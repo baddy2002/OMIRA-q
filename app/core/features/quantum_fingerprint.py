@@ -29,7 +29,7 @@ def _canonicalize_smiles(smiles: str) -> str:
     return Chem.MolToSmiles(mol)
 
 
-def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
+def _simulate_single_smiles_reservoir(smi: str, params: dict, device: torch.device) -> list[float]:
     """
     esegue la simulazione Pulser su una singola molecola ed estrae 
     le feature del Quantum Reservoir leggendo i limiti fisici dal dizionario params.
@@ -90,14 +90,13 @@ def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
     # waveform di detuning dal min al max in modo lineare
     det_wf = RampWaveform(pulse_duration, start=start_det, stop=stop_det)
     seq.add(Pulse(amp_wf, det_wf, phase=0.0), "rydberg_global")
-    is_gpu = get_optimal_device().type in ["cuda", "mps"]
+    is_gpu = device.type in ["cuda", "mps"]
     # esecuzione con StateResult
     config = SVConfig(
         observables=[StateResult()],
         log_level=logging.WARNING,
-        dt=16,
-        use_gpu=False,
-        #options={"nsteps": 25000}
+        dt=1,
+        gpu=is_gpu,
     )
     backend = SVBackend(sequence=seq, config=config, mimic_qpu=True)
     results = backend.run()
@@ -152,7 +151,8 @@ def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
         # controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
         # quindi indice 0 = 'r' (eccitato) e indice 1 = 'g' (ground).
         eigenstates = getattr(final_state, "eigenstates", ("r", "g"))
-        r_idx = 0 if str(eigenstates[0]).lower() in ("r", "1") else 1
+        # c'è un bug in emu-sv che inverte l'ordine degli autostati dentro il vettore .data
+        r_idx = 1 if str(eigenstates[0]).lower() in ("r", "1") else 0
 
         # reshape: un asse per ogni atomo con 2 elementi
         probs_tensor = probs_flat.reshape((2,) * n_active) # [2, 2, ..., 2]
@@ -234,10 +234,11 @@ def compute_quantum_fingerprints(
         )
         
         computed_count = 0
+        device = get_optimal_device()
         #esecuzione parallela
         with ProcessPoolExecutor(max_workers=max_workers) as executor:
             future_to_smi = {
-                executor.submit(_simulate_single_smiles_reservoir, smi, params): smi 
+                executor.submit(_simulate_single_smiles_reservoir, smi, params, device): smi 
                 for smi in missing_smiles
             }
             

@@ -229,13 +229,16 @@ class PulserFunction():#torch.autograd.Function):
             full_amp = np.concatenate(all_amps)  # Es. 18 * 16 = 288 ns totali
             full_det = np.concatenate(all_dets)
 
-            # Espandiamo la fase di ogni nodo per la durata waves_size e smussiamo i bordi
-            expanded_phases = np.repeat(all_phases, waves_size)
-            # Unwrap evita salti artificiali di 2*pi tra -3.14 e +3.14
-            unwrapped_phases = np.unwrap(expanded_phases)
-            # Derivata discreta (rad/ns -> rad/us moltiplicando per 1000, unità di detuning in Pulser)
-            phase_detuning_shift = np.gradient(unwrapped_phases) * 1000.0
-            # Sommiamo il contributo di fase al detuning e clippiamo ai limiti fisici del canale
+            # sfasamento tra nodi consecutivi senza salti artificiali di 2*pi
+            unwrapped_node_phases = np.unwrap(all_phases)
+            phase_diffs = np.diff(unwrapped_node_phases, prepend=unwrapped_node_phases[0])
+
+            # Spalma ogni salto di fase sull'intera durata del blocco (waves_size in µs)
+            # invece che su 1 singolo ns, così non satura il clip ed è visto fedelmente anche a dt=8 o dt=16
+            step_duration_us = waves_size * 1e-3
+            node_det_shifts = phase_diffs / step_duration_us
+            phase_detuning_shift = np.repeat(node_det_shifts, waves_size)
+
             full_det_eff = np.clip(full_det - phase_detuning_shift, min_detuning, max_detuning)
 
             amp_waveform = CustomWaveform(full_amp)
@@ -259,15 +262,15 @@ class PulserFunction():#torch.autograd.Function):
                     log_level=logging.WARNING,
                     #observables=[BitStrings(num_shots=50)],
                     #options={"n_steps": 50000},
-                    dt=16,  # Passo di discretizzazione in ns (default è 10 ns; abbassa a 4 o 5 se hai impulsi molto rapidi, alza a 20 per velocizzare)
-                    use_gpu=False,
+                    dt=4,  # Passo di discretizzazione in ns (default è 10 ns; abbassa a 4 ns per maggiore precisione (sarà più lento))
+                    gpu=False,
                 )
             else:
                 return SVConfig(
                     observables=[StateResult()],
                     log_level=logging.WARNING,
-                    dt=16,
-                    use_gpu=False,
+                    dt=4,
+                    gpu=False,
                     #observables=[BitStrings(num_shots=50)],
                     #options={"n_steps": 50000},   
                 )
@@ -507,7 +510,8 @@ class PulserFunction():#torch.autograd.Function):
             # controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
             # quindi indice 0 = 'r' (eccitato) e indice 1 = 'g' (ground).
             eigenstates = getattr(final_state, "eigenstates", ("r", "g"))
-            r_idx = 0 if str(eigenstates[0]).lower() in ("r", "1") else 1
+            # c'è un bug in emu-sv che inverte l'ordine degli autostati dentro il vettore .data
+            r_idx = 1 if str(eigenstates[0]).lower() in ("r", "1") else 0 
 
             # reshape: un asse per ogni atomo con 2 elementi
             probs_tensor = probs_flat.reshape((2,) * n_active) # [2, 2, ..., 2] con num_qubits assi
@@ -519,15 +523,18 @@ class PulserFunction():#torch.autograd.Function):
             # somma su tutti gli assi tranne i (probabilità di eccitazione 1-corpo <n_i>)
             for i in range(limit):
                 # l'asse del qubit i-esimo è escluso, in questo modo otteniamo la somma delle probabilità
-                # 
+                # di tutti gli stati mantenendo la separazione 0 - 1 solo per il qubit i-esimo
                 axes_to_sum = tuple(ax for ax in range(n_active) if ax != i)
+                # prendi solo quella di eccitazione (r_idx)
                 single_probs[i] = probs_tensor.sum(axis=axes_to_sum)[r_idx] 
 
             # somma su tutti gli assi tranne (i, j) (correlazione 2-corpi <n_i n_j>)
             for i in range(limit):
                 for j in range(i + 1, limit):
-                    # escludiamo gli assi dei due qubit
+                    # come prima raggruppiamo le probabilità dei vari stati ottenendo 
+                    # le probabilità per ogni combinazione di eccitazione dei due qubit (i, j)
                     axes_to_sum = tuple(ax for ax in range(n_active) if ax not in (i, j))
+                    # prendi solo quella di eccitazione di entrambi (r_idx, r_idx)
                     two_body[i, j] = probs_tensor.sum(axis=axes_to_sum)[r_idx, r_idx]
 
         # estri la parte triangolare superiore delle coppie (15 valori per 6 qubit)
