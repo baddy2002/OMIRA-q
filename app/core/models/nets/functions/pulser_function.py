@@ -260,12 +260,14 @@ class PulserFunction():#torch.autograd.Function):
                     #observables=[BitStrings(num_shots=50)],
                     #options={"n_steps": 50000},
                     dt=16,  # Passo di discretizzazione in ns (default è 10 ns; abbassa a 4 o 5 se hai impulsi molto rapidi, alza a 20 per velocizzare)
+                    use_gpu=False,
                 )
             else:
                 return SVConfig(
                     observables=[StateResult()],
                     log_level=logging.WARNING,
                     dt=16,
+                    use_gpu=False,
                     #observables=[BitStrings(num_shots=50)],
                     #options={"n_steps": 50000},   
                 )
@@ -493,39 +495,42 @@ class PulserFunction():#torch.autograd.Function):
             else:
                 vec = final_state
 
+            #probabilità secondo regola di born
             if hasattr(vec, "detach"):
                 probs_flat = (vec.abs() ** 2).detach().cpu().numpy().ravel()
             else:
                 probs_flat = (np.abs(np.asarray(vec)) ** 2).ravel()
 
-            # numero effettivo di atomi nello statevector (es. 2^6 = 64 -> n_active = 6)
+            # numero effettivo di atomi nello statevector
             n_active = int(round(np.log2(probs_flat.size)))
 
-            # Controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
+            # controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
             # quindi indice 0 = 'r' (eccitato) e indice 1 = 'g' (ground).
             eigenstates = getattr(final_state, "eigenstates", ("r", "g"))
             r_idx = 0 if str(eigenstates[0]).lower() in ("r", "1") else 1
 
-            # Reshape a tensore N-dimensionale (2, 2, ..., 2): un asse per ogni atomo
-            probs_tensor = probs_flat.reshape((2,) * n_active)
+            # reshape: un asse per ogni atomo con 2 elementi
+            probs_tensor = probs_flat.reshape((2,) * n_active) # [2, 2, ..., 2] con num_qubits assi
 
             single_probs = np.zeros(num_qubits, dtype=np.float32)
             two_body = np.zeros((num_qubits, num_qubits), dtype=np.float32)
 
             limit = min(n_active, num_qubits)
-            # Somma su tutti gli assi tranne i (probabilità marginale 1-corpo <n_i>)
+            # somma su tutti gli assi tranne i (probabilità di eccitazione 1-corpo <n_i>)
             for i in range(limit):
+                # l'asse del qubit i-esimo è escluso, in questo modo otteniamo la somma delle probabilità
+                # 
                 axes_to_sum = tuple(ax for ax in range(n_active) if ax != i)
-                single_probs[i] = probs_tensor.sum(axis=axes_to_sum)[r_idx]
+                single_probs[i] = probs_tensor.sum(axis=axes_to_sum)[r_idx] 
 
-            # Somma su tutti gli assi tranne (i, j) (correlazione 2-corpi <n_i n_j>)
+            # somma su tutti gli assi tranne (i, j) (correlazione 2-corpi <n_i n_j>)
             for i in range(limit):
                 for j in range(i + 1, limit):
+                    # escludiamo gli assi dei due qubit
                     axes_to_sum = tuple(ax for ax in range(n_active) if ax not in (i, j))
-                    # Con i < j, nel risultato 2x2 l'asse 0 corrisponde a i e l'asse 1 corrisponde a j
                     two_body[i, j] = probs_tensor.sum(axis=axes_to_sum)[r_idx, r_idx]
 
-        # Estraiamo la parte triangolare superiore delle coppie (15 valori per 6 qubit)
+        # estri la parte triangolare superiore delle coppie (15 valori per 6 qubit)
         upper_pairs = []
         for i in range(num_qubits):
             for j in range(i + 1, num_qubits):

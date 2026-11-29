@@ -8,8 +8,8 @@ params:
   dropout: 0.1
   num_node_features: 12
   num_edge_features: 7
-  use_morgan_fingerprint: True
-  use_quantum_fingerprint: False
+  use_morgan_fingerprint: False
+  use_quantum_fingerprint: True
   fingerprint_n_bits: 16
 training:
   epochs: 100                # classical: 200

@@ -6,7 +6,7 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import numpy as np
 from pulser import Pulse
-from emu_sv import SVBackend, SVConfig
+from emu_sv import SVBackend, SVConfig, StateResult
 import torch
 from rdkit import Chem
 
@@ -14,7 +14,6 @@ from pulser.devices import AnalogDevice
 from pulser.register import RectangularLatticeLayout
 from pulser.sequence import Sequence
 from pulser.waveforms import BlackmanWaveform, RampWaveform
-from pulser.backend import StateResult
 from pulser_simulation.simresults import SimulationResults
 from app.core.configs.configger import PipelineConfigger
 from app.core.utils.backend import get_optimal_device
@@ -47,7 +46,7 @@ def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
     spacing = max(6.0, float(qubit_min_distance) + 1.0)
 
     # layout che rispetta fill factor 
-    total_traps = num_qubits / p["backend_name"].get("max_layout_fill_factor", 0.5)
+    total_traps = num_qubits / params.get("max_layout_fill_factor", 0.5)
     cols = max(4, int(np.ceil(np.sqrt(total_traps))))
     rows = int(np.ceil((total_traps + cols - 1) // cols))
     layout = RectangularLatticeLayout(rows=rows, columns=cols, col_spacing=spacing, row_spacing=spacing)
@@ -95,12 +94,17 @@ def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
     # esecuzione con StateResult
     config = SVConfig(
         observables=[StateResult()],
+        log_level=logging.WARNING,
+        dt=16,
+        use_gpu=False,
         #options={"nsteps": 25000}
     )
     backend = SVBackend(sequence=seq, config=config, mimic_qpu=True)
     results = backend.run()
 
-    if hasattr(results, "get_final_state"):
+    if hasattr(results, "final_state"):
+        final_state = results.final_state
+    elif hasattr(results, "get_final_state"):
         final_state = results.get_final_state()
     else:
         final_state = results.get_result("state", 1.0)
@@ -127,6 +131,47 @@ def _simulate_single_smiles_reservoir(smi: str, params: dict) -> list[float]:
                     for j in range(i + 1, num_qubits):
                         if bits[i] == 1 and bits[j] == 1:
                             two_body[i, j] += p
+
+    else:
+        if hasattr(final_state, "data"):
+            vec = final_state.data
+        elif hasattr(final_state, "vector"):
+            vec = final_state.vector
+        else:
+            vec = final_state
+
+        #probabilità secondo regola di born
+        if hasattr(vec, "detach"):
+            probs_flat = (vec.abs() ** 2).detach().cpu().numpy().ravel()
+        else:
+            probs_flat = (np.abs(np.asarray(vec)) ** 2).ravel()
+
+        # numero effettivo di atomi nello statevector
+        n_active = int(round(np.log2(probs_flat.size)))
+
+        # controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
+        # quindi indice 0 = 'r' (eccitato) e indice 1 = 'g' (ground).
+        eigenstates = getattr(final_state, "eigenstates", ("r", "g"))
+        r_idx = 0 if str(eigenstates[0]).lower() in ("r", "1") else 1
+
+        # reshape: un asse per ogni atomo con 2 elementi
+        probs_tensor = probs_flat.reshape((2,) * n_active) # [2, 2, ..., 2]
+
+        single_probs = np.zeros(num_qubits, dtype=np.float32)
+        two_body = np.zeros((num_qubits, num_qubits), dtype=np.float32)
+
+        limit = min(n_active, num_qubits)
+        # somma su tutti gli assi tranne i (probabilità marginale 1-corpo <n_i>)
+        for i in range(limit):
+            axes_to_sum = tuple(ax for ax in range(n_active) if ax != i)
+            single_probs[i] = probs_tensor.sum(axis=axes_to_sum)[r_idx]
+
+        # somma su tutti gli assi tranne (i, j) (correlazione 2-corpi <n_i n_j>)
+        for i in range(limit):
+            for j in range(i + 1, limit):
+                axes_to_sum = tuple(ax for ax in range(n_active) if ax not in (i, j))
+                # Con i < j, nel risultato 2x2 l'asse 0 corrisponde a i e l'asse 1 corrisponde a j
+                two_body[i, j] = probs_tensor.sum(axis=axes_to_sum)[r_idx, r_idx]
 
     # covarianza quantistica: C_ij = <n_i n_j> - <n_i><n_j>
     # misuro quanto lo stato di due atomi varia in modo dipendente o indipendente
