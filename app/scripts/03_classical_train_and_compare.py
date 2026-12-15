@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
+from rdkit import Chem
 import torch
 import sys
 import random
@@ -267,46 +268,9 @@ def featurize_bond(bond) -> list[float]:
        en_diff_normalized,  
     ]
 
-def df_to_pyg_data_list(df: pd.DataFrame, task_cols: list[str], model_name: str = "gatv2", backend_name: str = "neutral_atom_sim") -> list[Data]:
-    """
-    converte il DataFrame in oggetti PyG Data con feature di nodo, arco, coordinate 3D
-    e supporto opzionale per le Fingerprint di Morgan/quantistiche e Data Augmentation 3D (SO(3)) mirata per EGAT.
-    """
-    from rdkit import Chem
-
+def get_data_list_appendix(df: pd.DataFrame, task_cols: list[str], use_fp: bool, fps: np.ndarray | None, use_q_fp: bool, q_fps: np.ndarray | None, expected_node_f: int, expected_edge_f: int) -> list[Data]:
     data_list = []
     n_random_pos = 0
-    
-    gcfg = configger.get_model_config(model_name)
-    p: dict = gcfg.get("params", {})
-    if backend_name != "classical":
-        bcfg = configger.get_backend_config(backend_name)
-        pb = bcfg.get("params", {})
-        p.update(pb)  # unisce i parametri del modello e del backend
-    # recupero dei parametri
-    expected_node_f = p.get("num_node_features", 12)
-    expected_edge_f = p.get("num_edge_features", 7)
-    
-    use_fp = p.get("use_morgan_fingerprint", gcfg.get("use_morgan_fingerprint", False))
-    n_bits = p.get("fingerprint_n_bits", gcfg.get("fingerprint_n_bits", 16))
-    radius = p.get("fingerprint_radius", gcfg.get("fingerprint_radius", 2))
-
-    
-    # morgan fingerprints
-    fps = None
-    if use_fp:
-        fps = compute_morgan_fingerprints(df["smiles"].tolist(), n_bits=n_bits, radius=radius)
-    
-    # --- QUANTUM FINGERPRINT ---
-    use_q_fp = p.get("use_quantum_fingerprint", gcfg.get("use_quantum_fingerprint", False))
-    q_fps = None
-    if use_q_fp:
-        # funzione che calcola offline (o carica da cache su disco) il vettore di feature per ogni molecola
-        # passiamo l'intera lista di smiles o il df
-        logger.info(f"Calcolo/Caricamento Quantum Fingerprint per {len(df)} molecole...")
-        q_fps = compute_quantum_fingerprints(df["smiles"].tolist(), p)
-    # ----------------------------------------------------------------
-
     for row_pos, (idx, row) in enumerate(df.iterrows()):
         smi = row["smiles"]
         mol = Chem.MolFromSmiles(smi)
@@ -364,11 +328,84 @@ def df_to_pyg_data_list(df: pd.DataFrame, task_cols: list[str], model_name: str 
 
         # fingerprint quantum
         if use_q_fp and q_fps is not None:
+            val = q_fps[row_pos]
+            if val is None:
+                raise ValueError(f"Fingerprint None trovato a row_pos={row_pos}")
             data_kwargs["quantum_fingerprint"] = torch.tensor(q_fps[row_pos], dtype=torch.float)
         
         data_list.append(Data(**data_kwargs))
 
     logger.info(f"df_to_pyg_data_list: {len(data_list)}/{len(df)} grafi costruiti (Fingerprint attive: {use_fp})")
+    return data_list
+    
+    
+def df_to_pyg_data_list(df: pd.DataFrame, task_cols: list[str], model_name: str = "gatv2", backend_name: str = "neutral_atom_sim", dataset_name: str = "default", infrastructure_name: str = "default") -> list[Data]:
+    """
+    converte il DataFrame in oggetti PyG Data con feature di nodo, arco, coordinate 3D
+    e supporto opzionale per le Fingerprint di Morgan/quantistiche e Data Augmentation 3D (SO(3)) mirata per EGAT.
+    """
+    from rdkit import Chem
+    
+    gcfg = configger.get_model_config(model_name)
+    p: dict = gcfg.get("params", {})
+    if backend_name != "classical":
+        bcfg = configger.get_backend_config(backend_name)
+        pb = bcfg.get("params", {})
+        p.update(pb)  # unisce i parametri del modello e del backend
+    # recupero dei parametri
+    expected_node_f = p.get("num_node_features", 12)
+    expected_edge_f = p.get("num_edge_features", 7)
+    
+   
+
+    def _compute_morgan_fingerprints(df, p):
+        use_fp = p.get("use_morgan_fingerprint", gcfg.get("use_morgan_fingerprint", False))
+        n_bits = p.get("fingerprint_n_bits", gcfg.get("fingerprint_n_bits", 16))
+        radius = p.get("fingerprint_radius", gcfg.get("fingerprint_radius", 2))
+        # morgan fingerprints
+        fps = None
+        if use_fp:
+            return use_fp, compute_morgan_fingerprints(df["smiles"].tolist(), n_bits=n_bits, radius=radius)
+
+        return False, None
+
+    # ----------------------------------------------------------------
+
+     # --- QUANTUM FINGERPRINT ---
+    use_q_fp = p.get("use_quantum_fingerprint", gcfg.get("use_quantum_fingerprint", False))
+    q_fps = None
+    if use_q_fp:
+        # funzione che calcola offline (o carica da cache su disco) il vettore di feature per ogni molecola
+        # passiamo l'intera lista di smiles o il df
+        logger.info(f"Calcolo/Caricamento Quantum Fingerprint per {len(df)} molecole...")
+        # estimator a parte per le fingerprint
+        gcfg_best = configger.get_best_model_config()
+
+        p_best =  gcfg_best.get("params", {})
+        # morgan fingerprints col moodello migliore
+        use_fp_best, fps_best = _compute_morgan_fingerprints(df, p_best)
+
+         
+        # calcola la data list prima senza quantum fingerprint
+        data_list = get_data_list_appendix(df, task_cols, use_fp=use_fp_best, fps=fps_best, use_q_fp=False, q_fps=None, expected_node_f=expected_node_f, expected_edge_f=expected_edge_f)
+        
+        best_net = define_target_neural_net(model_name, backend_name, dataset_name, infrastructure_name, want_best_config=True)
+        best_est = NeuralEstimator( best_net, 
+                            gcfg_best,
+                            backend_name,
+                            ranking_fn=None
+                        )
+        q_fps = compute_quantum_fingerprints(df["smiles"].tolist(), p, NeuralEstimator.get_best_model_hash(configger=configger), best_est, data_list)
+        # data list con quantum fp
+        data_list = get_data_list_appendix(df, task_cols, use_fp=use_fp_best, fps=fps_best, use_q_fp=use_q_fp, q_fps=q_fps, expected_node_f=expected_node_f, expected_edge_f=expected_edge_f)
+    else:
+        # morgan fingerprints col moodello attuale
+        use_fp, fps = _compute_morgan_fingerprints(df, p)
+
+        # calcola la data list
+        data_list = get_data_list_appendix(df, task_cols, use_fp=use_fp, fps=fps, use_q_fp=False, q_fps=None, expected_node_f=expected_node_f, expected_edge_f=expected_edge_f)
+           
+    
     return data_list
 
 def evaluate_multitask_predictions(y_true: np.ndarray, y_pred_prob: np.ndarray) -> dict:
@@ -477,16 +514,17 @@ def parse_args():
     p = argparse.ArgumentParser(description="Training di un modello con un seed")
     p.add_argument("--model", required=True, choices=["xgboost", "gatv2", "egnn3", "dmpnn"], help="modello da addestrare")
     p.add_argument("--backend", required=True, choices=["classical", "neutral_atom_sim", "neutral_atom_hw", "dwave_sim"], help="backend da usare")
+    p.add_argument("--infrastructure", required=True, choices=["local", "booster", "dcgp"], help="infrastruttura di esecuzione")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--k", type=int, nargs="+", default=[50, 100],
                    help="budget di molecole testabili per report, uno o più valori")
     return p.parse_args()
 
 
-def setup_logging(model: str, seed: int, backend: str) -> None:
+def setup_logging(model: str, seed: int, backend: str, infrastructure: str) -> None:
     debug_dir = Path("data/debug")
     debug_dir.mkdir(parents=True, exist_ok=True)
-    log_file = debug_dir / f"train_{backend}_{model}_seed{seed}.log"
+    log_file = debug_dir / f"train_{infrastructure}_{backend}_{model}_seed{seed}.log"
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -555,11 +593,18 @@ def load_surrogate_net(input_dim, bp, p):
         logger.warning("ATTENZIONE: Pesi del surrogato non trovati! Ricordati di far girare lo script 05.")
     return surrogate_net
 
-def define_target_neural_net(model_name: str = "gatv2", backend_name: str = "classical", dataset_name: str = 'nci') -> torch.nn.Module:
+def define_target_neural_net(model_name: str = "gatv2", backend_name: str = "classical", dataset_name: str = 'nci', infrastructure_name: str = 'local', want_best_config: bool = False) -> torch.nn.Module:
     """Definisce l'architettura della rete neurale target in base al nome del modello."""
-    gcfg = configger.get_model_config(model_name)
-    bcfg = configger.get_backend_config(backend_name)
-    ncicfg = configger.get_data_config(dataset_name)
+    if want_best_config:
+        gcfg = configger.get_best_model_config()
+        bcfg = configger.get_best_backend_config()
+        ncicfg = configger.get_best_data_config()
+        infra_cfg_p = configger.get_best_infrastructure_config()["params"]
+    else:
+        gcfg = configger.get_model_config(model_name)
+        bcfg = configger.get_backend_config(backend_name)
+        ncicfg = configger.get_data_config(dataset_name)
+        infra_cfg_p = configger.get_infrastructure_config(infrastructure_name)["params"]
     p = gcfg["params"]
     bp = bcfg["params"]
     surrogate_net=None
@@ -584,7 +629,8 @@ def define_target_neural_net(model_name: str = "gatv2", backend_name: str = "cla
             fingerprint_n_bits=p.get("fingerprint_n_bits", 256),
             backend_config=bcfg,
             use_hybrid=False,
-            use_quantum_fingerprint=p.get("use_quantum_fingerprint", False)
+            use_quantum_fingerprint=p.get("use_quantum_fingerprint", False),
+            infrastructure_params=infra_cfg_p
         )
     elif model_name == "egnn3":
         return EGNNNet(
@@ -614,15 +660,23 @@ def define_target_neural_net(model_name: str = "gatv2", backend_name: str = "cla
     else:
         raise ValueError(f"Modello neurale non supportato: {model_name}")
 
-def run_neural(train_df, val_df, test_df, task_cols, seed: int, model_name: str, backend_name: str, dataset_name: str):
+def run_neural(train_df, val_df, test_df, task_cols, seed: int, model_name: str, backend_name: str, dataset_name: str, infrastructure_name: str):
     gcfg = configger.get_model_config(model_name)
     p = gcfg["params"]
     batch_size = gcfg.get("training", {}).get("batch_size", 64)
 
+    net = define_target_neural_net(model_name, backend_name, dataset_name, infrastructure_name, want_best_config=False)
+    est = NeuralEstimator(
+        net,
+        gcfg,
+        backend_name,
+        ranking_fn=lambda yt, yp: multitask_ranking_metrics(yt, yp, task_cols, k=50),
+    )
+
     # costruzione delle liste PyG Data base
-    train_data_list = df_to_pyg_data_list(train_df, task_cols, model_name, backend_name)
-    val_data_list = df_to_pyg_data_list(val_df, task_cols, model_name, backend_name)
-    test_data_list = df_to_pyg_data_list(test_df, task_cols, model_name, backend_name)
+    train_data_list = df_to_pyg_data_list(train_df, task_cols, model_name, backend_name, dataset_name, infrastructure_name) 
+    val_data_list = df_to_pyg_data_list(val_df, task_cols, model_name, backend_name, dataset_name, infrastructure_name)
+    test_data_list = df_to_pyg_data_list(test_df, task_cols, model_name, backend_name, dataset_name, infrastructure_name)
 
     if model_name == "egnn3":
         # num_aug_per_mol=1 raddoppia i dati: 11.308 originali + 11.308 ruotati/jitterati = 22.616 campioni
@@ -638,23 +692,25 @@ def run_neural(train_df, val_df, test_df, task_cols, seed: int, model_name: str,
     val_loader = DataLoader(val_data_list, batch_size=batch_size, shuffle=False)
     test_loader = DataLoader(test_data_list, batch_size=batch_size, shuffle=False)
 
-    net = define_target_neural_net(model_name, backend_name, dataset_name)
-    est = NeuralEstimator(
-        net,
-        gcfg,
-        backend_name,
-        ranking_fn=lambda yt, yp: multitask_ranking_metrics(yt, yp, task_cols, k=50),
-    )
+    
     history = est.fit(train_loader, val_loader)
     preds = est.predict_proba(test_loader)
-    est.save(configger.paths["models_output_dir"] / f"{backend_name}_{model_name}_seed{seed}")
+    est.save(configger.paths["models_output_dir"] / f"{infrastructure_name}_{backend_name}_{model_name}_seed{seed}")
+    # se il modello è il migliore salva 
+    if est.is_best():
+        best_model_dir = configger.paths["models_output_dir"] / configger.paths["best_model_dir"]
+        est.save_best(best_model_dir, 
+                best_model_dir/ configger.paths["best_model_metrics_file"], 
+                names=[model_name, backend_name, dataset_name, infrastructure_name])
+    else: 
+        logger.info(f"Modello non migliore, non salvato come best model")
     return preds, history.to_dict()
 
 def main():
     args = parse_args()
-    setup_logging(args.model, args.seed, args.backend)
+    setup_logging(args.model, args.seed, args.backend, args.infrastructure)
     set_seed(args.seed)
-    logger.info(f"=== RUN model={args.backend}_{args.model} seed={args.seed} k={args.k} ===")
+    logger.info(f"=== RUN model={args.infrastructure}_{args.backend}_{args.model} seed={args.seed} k={args.k} ===")
 
     paths = configger.paths
     runs_dir = paths["models_output_dir"] / "runs"
@@ -670,7 +726,7 @@ def main():
     if args.model == "xgboost":
         preds, history = run_xgboost(train_df, val_df, test_df, task_cols, args.seed)
     else:
-        preds, history = run_neural(train_df, val_df, test_df, task_cols, args.seed, args.model, args.backend, 'nci')
+        preds, history = run_neural(train_df, val_df, test_df, task_cols, args.seed, args.model, args.backend, 'nci', args.infrastructure)
 
     report = ranking_report(y_test, preds, task_cols, args.k)
     report.update({"model": args.model, "seed": args.seed, "k_values": args.k})
@@ -678,7 +734,7 @@ def main():
         report["history"] = history
         report["best_epoch"] = int(np.argmin(history["val_loss"])) + 1
 
-    out = runs_dir / f"{args.backend}_{args.model}_seed{args.seed}.json"
+    out = runs_dir / f"{args.infrastructure}_{args.backend}_{args.model}_seed{args.seed}.json"
     out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     logger.info(f"ROC-AUC medio: {report['roc_auc_mean']:.4f}")

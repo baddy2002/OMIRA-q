@@ -1,0 +1,4 @@
+name: "dcgp"
+params:
+  cpu_max_workers: 64 # ne ha 112
+  pulser_sv_gpu: False

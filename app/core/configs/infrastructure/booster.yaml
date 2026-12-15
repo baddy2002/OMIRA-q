@@ -1,0 +1,4 @@
+name: "booster"
+params:
+  cpu_max_workers: 32
+  pulser_sv_gpu: False

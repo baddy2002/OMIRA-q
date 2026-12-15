@@ -1,0 +1,4 @@
+name: "local"
+params:
+  cpu_max_workers: 4
+  pulser_sv_gpu: True

@@ -51,3 +51,8 @@ https://arxiv.org/html/2403.11931v1#:~:text=The%20ability%20to%20solve%20the%20M
 
 estrai pesi di fusion_head per vedere il contributo
 del layer quantistico e di quello classico insieme
+
+POST CHIAMATA: 
+0. esecuzione cluster 112 core Leonardo               v
+1. metti a posto featurizer come concordato con anita con le ultime features della rete allenata
+2. fubini study

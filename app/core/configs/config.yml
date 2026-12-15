@@ -6,6 +6,13 @@ paths:
   preprocessed_input_dir: "data/input/preprocessed"
   preprocessed_output_dir: "data/output/preprocessed"
   models_output_dir: "data/output/models"
+  best_model_dir: "best_model"
+  best_model_metrics_file: "metrics.json"
+  best_model_weights_file: "model_weights.pt"
+  best_model_config_file: "model_config.yaml"
+  best_backend_config_file: "backend_config.yaml"
+  best_data_config_file: "data_config.yaml"
+  best_infrastructure_config_file: "infrastructure_config.yaml"
 
 datasets:
   nci60: "app/core/configs/data/nci.yaml"
@@ -14,3 +21,4 @@ use_legacy_api_loader: False
 exclude_panels: ["FIB", "LYM", "MIS", "RHT", "SAR", "SCL"]
 
 quantum_cache_dir: ".cache/quantum_fingerprints"
+qubit_positions_cache_dir: ".cache/qubit_positions"

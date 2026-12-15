@@ -40,7 +40,8 @@ class GATv2Net(nn.Module):
         backend_config: dict = {},
         n_heavy_max: int = 20,
         use_hybrid: bool = True,
-        use_quantum_fingerprint: bool = False
+        use_quantum_fingerprint: bool = False,
+        infrastructure_params: dict = {}
     ) -> None:
         super().__init__()
         self.dropout = dropout
@@ -79,7 +80,7 @@ class GATv2Net(nn.Module):
             self.lin_in += (self.num_qubits + (self.num_qubits * (self.num_qubits - 1)) // 2)
         self.fc1 = nn.Linear(self.lin_in, hidden_dim)
         self.fc2 = nn.Linear(hidden_dim, num_tasks)
-        if self.backend_name != 'classical':
+        if self.backend_name.startswith('neutral_atom'):
             # nel caso quantistico non c'è pooling, ogni nodo prepara dei parametri quantistici
             node_embedding_dim = hidden_dim * heads
         
@@ -96,7 +97,7 @@ class GATv2Net(nn.Module):
             logger.info(f"qubits: {self.num_qubits}")
             self.max_amplitude = self.quantum_params_config.get("max_amplitude", 12.556)
             self.max_detuning = self.quantum_params_config.get("max_detuning", 125.56)
-            
+
             # LayerNorm per stabilizzare la scala delle feature della GNN
             self.feature_norm = nn.LayerNorm(node_embedding_dim)
 
@@ -104,7 +105,6 @@ class GATv2Net(nn.Module):
             self.amp_norm = nn.LayerNorm(self.waves_size)
             self.det_norm = nn.LayerNorm(self.waves_size)
 
-            #TODO: implementare altri metodi di riduzione dimensionale (es VAE/VQ-VAE)
             # layer di proiezione che adatta output GNN 
             # ai parametri di controllo richiesti da Pulser
             self.node_feature_projector = nn.Linear(node_embedding_dim, self.params_per_node)
@@ -134,14 +134,35 @@ class GATv2Net(nn.Module):
                 num_qubits= self.num_qubits,
                 backend_params=self.quantum_params_config,
                 use_hybrid=use_hybrid,
-                surrogate_net=surrogate_net
+                surrogate_net=surrogate_net,
+                infrastructure_params=infrastructure_params
             )
 
             #multi label head 
             self.multi_label_head = nn.Linear(self.quantum_dim, num_tasks)
             self.fusion_head = nn.Linear(num_tasks * 2, num_tasks)
 
+        elif self.backend_name.startswith('dwave'):
+            # nel caso quantistico non c'è pooling, ogni nodo prepara dei parametri quantistici
+            node_embedding_dim = hidden_dim * heads
+                    
+            self.current_epoch = 0
+            self.j_params = self.quantum_params_config.get("j_params", 1)
+            self.h_params = self.quantum_params_config.get("h_params", 1)
+            self.params_per_node = self.j_params + self.h_params
+            self.num_qubits =  self.quantum_params_config["max_qubits"]
+            
+            # dimensione uscita quantum 
+            self.quantum_dim = self.num_qubits + (self.num_qubits * (self.num_qubits - 1)) // 2
+            logger.info(f"qubits: {self.num_qubits}")
 
+            #TODO: limite delle features h, j, A e B etc
+                        
+            # LayerNorm per stabilizzare la scala delle feature della GNN
+            self.feature_norm = nn.LayerNorm(node_embedding_dim)
+
+            #TODO: da completare come per neutral_atom
+            
     def define_waves_form(self):
         """
         Inizializza la base di Chebyshev per la costruzione delle forme d'onda temporali.
@@ -224,7 +245,7 @@ class GATv2Net(nn.Module):
         coords_flat = self.position_projector(graph_out) # [Batch, num_qubits * 2]
         qubit_positions = coords_flat.view(-1, self.num_qubits, 2) # [Batch, num_qubits, 2]
         return qubit_positions
-    
+
     def forward(self, data) -> torch.Tensor:
         x, edge_index, edge_attr, batch = data.x, data.edge_index, data.edge_attr, data.batch
 
@@ -281,12 +302,64 @@ class GATv2Net(nn.Module):
                 mask=mask
             )
             
-            qubit_probs = self.apply_quantum_layer(x_projected, mask, qubit_positions)
+            qubit_probs = self.apply_quantum_layer(x_projected, mask, qubit_positions=qubit_positions)
 
             quantum_logits = self.multi_label_head(qubit_probs)
             combined = torch.cat([quantum_logits, classical_logits], dim=-1)
             logits = self.fusion_head(combined)  # [batch_size, C]
             return logits
+
+    def get_qubit_positions(self, data, batch_smiles: list[str], missing_smiles: list[str]):
+        x, edge_index, edge_attr, batch = data.x, data.edge_index, data.edge_attr, data.batch
+
+        x = self.node_encoder(x)
+
+        for conv in self.convs:
+            x = conv(x, edge_index, edge_attr=edge_attr)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        
+        # Pooling globale: media e max concatenati lungo l'asse delle feature 
+        x_mean = global_mean_pool(x, batch)
+        x_max = global_max_pool(x, batch)
+        graph_repr = torch.cat([x_mean, x_max], dim=-1)
+        extra_features = [graph_repr]
+        # Fusione opzionale con la Fingerprint di Morgan
+        if self.use_morgan_fingerprint and hasattr(data, "fingerprint"):
+            fp = data.fingerprint
+            
+            # Se PyG ha appiattito la fingerprint in un tensore 1D durante il batching:
+            if fp.dim() == 1:
+                # Ricaviamo il batch_size effettivo contando quanti grafi unici ci sono nel batch
+                batch_size = batch.max().item() + 1
+                fp = fp.view(batch_size, -1)
+                
+            extra_features.append(fp)
+
+        if self.use_quantum_fingerprint and hasattr(data, "quantum_fingerprint"):
+            q_fp = data.quantum_fingerprint
+            if q_fp.dim() == 1:
+                batch_size = batch.max().item() + 1
+                q_fp = q_fp.view(batch_size, -1)
+            extra_features.append(q_fp)
+
+        graph_out = torch.cat(extra_features, dim=-1)
+        x = F.relu(self.fc1(graph_out))
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        classical_logits = self.fc2(x)
+        if self.backend_name == 'classical':
+            #ritorna 
+            if not torch.isfinite(classical_logits).all():
+                raise RuntimeError("Logits non finiti nel forward di GATv2Net")
+            return classical_logits
+        else:
+            
+            qubit_positions = self.compute_position_embeddings(graph_out)
+            registers = self._get_qubit_layout(qubit_positions=qubit_positions, 
+                                               batch_smiles=batch_smiles, 
+                                               missing_smiles=missing_smiles)
+            return registers
+                
 
     def apply_quantum_layer(self, x_projected, mask, qubit_positions):
          # tensore al layer Pulser (simulazione per ogni molecola nel batch)
@@ -295,3 +368,12 @@ class GATv2Net(nn.Module):
         logger.debug(f"quantum classifier output: {quantum_out}")
         
         return quantum_out
+
+
+    def _get_qubit_layout(self, qubit_positions, batch_smiles: list[str], missing_smiles: list[str]):
+        # il layer Pulser restituisce direttamente l'output del layout.define_register
+        return self.qvc_classifier.get_layout(qubit_positions=qubit_positions, batch_smiles=batch_smiles, missing_smiles=missing_smiles)
+
+
+    def apply_quantum_reservoir(self, register_dict, batch_smiles: list[str], missing_smiles):
+        return self.qvc_classifier.apply_adiabatic_trasformation(register_dict, batch_smiles=batch_smiles, missing_smiles=missing_smiles)

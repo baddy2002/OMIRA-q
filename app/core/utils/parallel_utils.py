@@ -5,24 +5,19 @@ import os
 import threading
 import atexit
 
-class ExecutorSingleton:
-    _instance = None
-    _lock = threading.Lock()
+def _init_cpu_worker():
+    """Eseguito una sola volta all'avvio di ciascun processo worker CPU."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
-    def __new__(cls, max_workers=8):
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super(ExecutorSingleton, cls).__new__(cls)
-                    cls._instance.executor = ThreadPoolExecutor(max_workers=max_workers)
-        return cls._instance
-
-    @classmethod
-    def get_executor(cls, max_workers=8):
-        if cls._instance is None:
-            cls._instance = cls(max_workers=max_workers)
-        return cls._instance._instance.executor if hasattr(cls._instance, '_instance') else cls._instance.executor
-
+    try:
+        import torch
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 
 def _init_gpu_worker(gpu_queue):
     """Eseguito una sola volta all'avvio di ciascun processo figlio."""
@@ -37,6 +32,31 @@ def _init_gpu_worker(gpu_queue):
 
     import torch
     torch.set_num_threads(1)
+
+
+class CPUProcessPoolSingleton:
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls, max_workers: int = 8):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    inst = super().__new__(cls)
+                    ctx = mp.get_context("spawn")
+                    inst.max_workers = max_workers
+                    inst.executor = ProcessPoolExecutor(
+                        max_workers=max_workers,
+                        mp_context=ctx,
+                        initializer=_init_cpu_worker,
+                    )
+                    atexit.register(inst.executor.shutdown, wait=False)
+                    cls._instance = inst
+        return cls._instance
+
+    @classmethod
+    def get_executor(cls, max_workers: int = 8):
+        return cls(max_workers=max_workers).executor
 
 class GPUProcessPoolSingleton:
     _instance = None

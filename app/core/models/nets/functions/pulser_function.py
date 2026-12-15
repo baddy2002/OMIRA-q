@@ -8,13 +8,13 @@ from pulser import Register, Sequence, Pulse
 from pulser.backend import NoiseModel
 from pulser.backend import BitStrings
 from emu_sv import SVBackend, SVConfig, StateResult
+from pulser.waveforms import BlackmanWaveform, RampWaveform
 from pulser.register import RectangularLatticeLayout
 from pulser.waveforms import CustomWaveform
 import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
 
-from app.core.utils import backend
-from app.core.utils.parallel_utils import ExecutorSingleton, GPUProcessPoolSingleton
+from app.core.utils.backend import get_optimal_device
+from app.core.utils.parallel_utils import CPUProcessPoolSingleton, GPUProcessPoolSingleton
 
 logger = logging.getLogger("PulserFunction")
 
@@ -30,7 +30,6 @@ class PulserFunction():#torch.autograd.Function):
             coords_np = coords_t.detach().cpu().numpy()
         else:
             coords_np = np.clip(qubit_positions_coords, -qubit_max_origin_distance, qubit_max_origin_distance)
-
     
         # rispetto del fill factor necessario 
         total_traps_needed = num_qubits / max_layout_fill_factor
@@ -226,10 +225,11 @@ class PulserFunction():#torch.autograd.Function):
                 phase=safe_phase
             )
         else: 
-            full_amp = np.concatenate(all_amps)  # Es. 18 * 16 = 288 ns totali
+            full_amp = np.concatenate(all_amps)  
             full_det = np.concatenate(all_dets)
 
             # sfasamento tra nodi consecutivi senza salti artificiali di 2*pi
+            '''
             unwrapped_node_phases = np.unwrap(all_phases)
             phase_diffs = np.diff(unwrapped_node_phases, prepend=unwrapped_node_phases[0])
 
@@ -240,37 +240,34 @@ class PulserFunction():#torch.autograd.Function):
             phase_detuning_shift = np.repeat(node_det_shifts, waves_size)
 
             full_det_eff = np.clip(full_det - phase_detuning_shift, min_detuning, max_detuning)
-
+            '''
             amp_waveform = CustomWaveform(full_amp)
-            det_waveform = CustomWaveform(full_det_eff)
+            det_waveform = CustomWaveform(full_det) 
             pulse = Pulse(
                 amplitude=amp_waveform,
                 detuning=det_waveform,
-                phase=0.0 #fase fissa come vuole pulser
+                phase=0.0 #fase fissa come vuole emu-sv
             )
         return pulse
 
     @staticmethod
-    def build_sv_config(backend_name, noise_model):
+    def build_sv_config(backend_name, noise_model, infrastructure_params):
         if backend_name == 'neutral_atom_sim':
-            # Usa la signature corretta per evitare AttributeError su samples_per_run
             if noise_model is not None:
                 return SVConfig(
                     noise_model=noise_model,
                     prefer_device_noise_model=True,
                     observables=[StateResult(evaluation_times=[1.0])],
                     log_level=logging.WARNING,
-                    #observables=[BitStrings(num_shots=50)],
-                    #options={"n_steps": 50000},
                     dt=4,  # Passo di discretizzazione in ns (default è 10 ns; abbassa a 4 ns per maggiore precisione (sarà più lento))
-                    gpu=False,
+                    gpu=infrastructure_params.get("pulser_sv_gpu", False),
                 )
             else:
                 return SVConfig(
                     observables=[StateResult()],
                     log_level=logging.WARNING,
                     dt=4,
-                    gpu=False,
+                    gpu=infrastructure_params.get("pulser_sv_gpu", False),
                     #observables=[BitStrings(num_shots=50)],
                     #options={"n_steps": 50000},   
                 )
@@ -278,9 +275,277 @@ class PulserFunction():#torch.autograd.Function):
             raise NotImplementedError("Real QPU training not implemented")
 
     @staticmethod
+    def map_to_layout(
+        num_qubits, qubit_positions_embedding_sample, 
+        qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor
+    ):
+
+        return PulserFunction._build_register(
+                    num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, qubit_positions_embedding_sample
+                )
+
+    @staticmethod
+    def apply_adiabatic_trasformation(device, params, register_dict: dict, infrastructure_params, batch_smiles: list[str], missing_smiles: list[str]):
+        batch_size = len(register_dict.keys())
+        classical_device = get_optimal_device()
+        is_gpu = classical_device.type in ["cuda", "mps"]
+        if not is_gpu:
+            executor = CPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su CPU (max_workers={executor._max_workers}) ---")
+            outputs = PulserFunction.handle_cpu_adiabatic_trasformation(
+                batch_size, device, params, executor, register_dict, batch_smiles, missing_smiles
+            )
+        else:
+            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su GPU (max_workers={gpu_pool._max_workers}) ---")
+            outputs = PulserFunction.handle_gpu_adiabatic_trasformation(
+                batch_size, device, params, gpu_pool, register_dict, infrastructure_params, batch_smiles, missing_smiles
+            )
+
+        return outputs
+        #out_tensor = torch.tensor(np.array(outputs), device=classical_device, dtype=torch.float32)
+        #return out_tensor
+
+    def handle_gpu_adiabatic_trasformation(batch_size, device, params, gpu_pool, register_dict, infrastructure_params, batch_smiles, missing_smiles):
+        missing_set = set(missing_smiles)
+        task_smiles = []
+        
+        tasks_kwargs = []
+        out_dict = {}
+        for b in range(batch_size):
+            smi = batch_smiles[b]
+            
+            # calcola solo se è tra i mancanti
+            if smi not in missing_set and smi not in task_smiles:
+                continue
+
+            tasks_kwargs.append(
+                dict(
+                    device=device,
+                    params=params,
+                    register=register_dict[smi]
+                )
+                
+            )
+            task_smiles.append(smi)
+        num_tasks = len(tasks_kwargs)
+        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Adiabatica (Totale: {num_tasks} molecole) ---")
+        try:
+            num_workers = infrastructure_params.get("cpu_max_workers", mp.cpu_count())
+            chunk = max(1, num_tasks// num_workers)
+            outputs = list(gpu_pool.map(PulserFunction._simulate_single_adiabatic_trasformation, tasks_kwargs, chunksize=chunk))
+            completed = len(outputs)
+            if num_tasks > 0:
+                logger.info(f"[FEATURIZER] Completate {completed}/{num_tasks} molecole ({(completed/num_tasks)*100:.1f}%)")
+            else:
+                logger.warning(f"[FEATURIZER] nessuna molecola da calcolare in questo batch")
+            if completed > 0:
+                arr_batch = np.asarray(outputs, dtype=np.float64)  # shape: (batch, 21)
+                stds = np.std(arr_batch, axis=0)
+                logger.info(f"Std min/mean/max sulle 21 feature: {stds.min()}, {stds.mean()}, {stds.max()}")
+                logger.info(f"Feature con std > 1e-5: {np.sum(stds > 1e-5)} / 21")
+                first_res = np.asarray(outputs[0], dtype=np.float64)
+                last_res = np.asarray(outputs[-1], dtype=np.float64)
+                print("diff vettore (21):", last_res - first_res)
+                print("diff single (primi 6):", last_res[:6] - first_res[:6])
+                print("diff pairs (ultimi 15):", last_res[6:] - first_res[6:])
+                logger.info(f"[FEATURIZER] Ultimo mean_prob: {np.mean(last_res):.6f}")
+        except Exception as e:
+            logger.error(f"unexpected error: {e}")
+            raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
+        for smi, feat in zip(task_smiles, outputs):
+            out_dict[smi] = feat
+        return out_dict
+
+    def handle_cpu_adiabatic_trasformation(batch_size, device, params, executor, register_dict, batch_smiles, missing_smiles):
+        missing_set = set(missing_smiles)
+        task_smiles = []
+        
+        tasks = []
+        out_dict = {}
+        for b in range(batch_size):
+            smi = batch_smiles[b]
+                        
+            # calcola solo se è tra i mancanti
+            if smi not in missing_set:
+                continue
+
+            simulate_fn = partial(
+                PulserFunction.simulate_single_adiabatic_trasformation,
+                device=device,
+                params=params,
+                register=register_dict[smi]
+            )
+            tasks.append(simulate_fn)
+            task_smiles.append(smi)
+
+        # Esecuzione parallela sul batch tramite ThreadPool
+        future_to_idx = {executor.submit(fn): idx for idx, fn in enumerate(tasks)}
+        outputs = [None] * batch_size
+        completed = 0
+
+        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Adiabatica (Totale: {batch_size} molecole) ---")
+        try:
+            for future in concurrent.futures.as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                res = future.result()
+                outputs[idx] = res
+                completed += 1
+                
+                # Logga l'avanzamento (es. ogni 4 molecole o ad ogni singola molecola)
+                if completed == batch_size:
+                    logger.info(f"[FORWARD] Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(res):.3f}")
+        except Exception as e:
+            logger.error(f"unexpected error: {e}")
+            raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
+        for smi, feat in zip(task_smiles, outputs):
+            out_dict[smi] = feat
+        return out_dict
+
+    @staticmethod
+    def simulate_single_adiabatic_trasformation(device, params, register):
+        # canale rydberg globale per tutti i qubit
+        seq = Sequence(register, device)
+        seq.declare_channel("rydberg_global", "rydberg_global")
+        channel_obj = device.channels["rydberg_global"]
+    
+        # durata impulso standard per transizione adiabatica
+        pulse_duration = 1600  # ns (1.6 us)
+        duration_us = pulse_duration * 1e-3
+    
+        # ampiezza (rad/µs)
+        max_amp_cfg = float(params.get("max_amplitude", 12.566))
+        max_amp_hardware = channel_obj.max_amp if channel_obj.max_amp is not None else 12.566
+        # margine di sicurezza 15%
+        target_peak_amp = min(max_amp_cfg, max_amp_hardware) * 0.85  
+    
+        # BlackmanWaveform: area della campana è il 42% dell'area totale
+        # Area = Peak * 0.42 * T_us
+        safe_area = float(target_peak_amp * 0.42 * duration_us)
+        amp_wf = BlackmanWaveform(pulse_duration, area=safe_area)
+    
+        # limiti Detuning
+        min_det_cfg = float(params.get("min_detuning_feat", -6.28))
+        max_det_cfg = float(params.get("max_detuning_feat", 6.28))
+    
+        # controlla se i limiti vanno bene per il canale
+        if channel_obj.max_abs_detuning is not None:
+            hw_max_det = float(channel_obj.max_abs_detuning)
+            start_det = max(min_det_cfg, -hw_max_det)
+            stop_det = min(max_det_cfg, hw_max_det)
+        else:
+            start_det = min_det_cfg
+            stop_det = max_det_cfg
+    
+        # waveform di detuning dal min al max in modo lineare
+        det_wf = RampWaveform(pulse_duration, start=start_det, stop=stop_det)
+        seq.add(Pulse(amp_wf, det_wf, phase=0.0), "rydberg_global")
+
+        classical_device = get_optimal_device()
+        is_gpu = classical_device.type in ["cuda", "mps"]
+        # esecuzione con StateResult
+        config = SVConfig(
+            observables=[StateResult()],
+            log_level=logging.WARNING,
+            dt=1,
+            gpu=is_gpu,
+        )
+        backend = SVBackend(sequence=seq, config=config, mimic_qpu=True)
+        results = backend.run()
+    
+        if hasattr(results, "final_state"):
+            final_state = results.final_state
+        elif hasattr(results, "get_final_state"):
+            final_state = results.get_final_state()
+        else:
+            final_state = results.get_result("state", 1.0)
+        num_qubits = params.get("max_qubits", 6)
+        # estrazione 1-body e 2-body correlators (Reservoir)
+        single_probs = np.zeros(num_qubits, dtype=np.float32)
+        two_body = np.zeros((num_qubits, num_qubits), dtype=np.float32)
+    
+        if hasattr(final_state, "probabilities"):
+            probs_obj = final_state.probabilities()
+            if isinstance(probs_obj, dict):
+                for state_str, p in probs_obj.items():
+                    if p <= 1e-7:
+                        continue
+                    #pulisci la stringa di stato e converti in bit
+                    clean = state_str.replace("|", "").replace(">", "").replace(",", "").strip()
+                    bits = [1 if c in ('1', 'r', 'R') else 0 for c in clean[:num_qubits]]
+                    
+                    for i in range(num_qubits):
+                        if bits[i] == 1:
+                            single_probs[i] += p
+                    
+                    for i in range(num_qubits):
+                        for j in range(i + 1, num_qubits):
+                            if bits[i] == 1 and bits[j] == 1:
+                                two_body[i, j] += p
+    
+        else:
+            if hasattr(final_state, "data"):
+                vec = final_state.data
+            elif hasattr(final_state, "vector"):
+                vec = final_state.vector
+            else:
+                vec = final_state
+    
+            #probabilità secondo regola di born
+            if hasattr(vec, "detach"):
+                probs_flat = (vec.abs() ** 2).detach().cpu().numpy().ravel()
+            else:
+                probs_flat = (np.abs(np.asarray(vec)) ** 2).ravel()
+    
+            # numero effettivo di atomi nello statevector
+            n_active = int(round(np.log2(probs_flat.size)))
+    
+            # controlla l'ordine degli autostati in emu-sv: di default eigenstates=('r', 'g'),
+            # quindi indice 0 = 'r' (eccitato) e indice 1 = 'g' (ground).
+            eigenstates = getattr(final_state, "eigenstates", ("r", "g"))
+            # c'è un bug in emu-sv che inverte l'ordine degli autostati dentro il vettore .data
+            r_idx = 1 if str(eigenstates[0]).lower() in ("r", "1") else 0
+    
+            # reshape: un asse per ogni atomo con 2 elementi
+            probs_tensor = probs_flat.reshape((2,) * n_active) # [2, 2, ..., 2]
+    
+            single_probs = np.zeros(num_qubits, dtype=np.float32)
+            two_body = np.zeros((num_qubits, num_qubits), dtype=np.float32)
+    
+            limit = min(n_active, num_qubits)
+            # somma su tutti gli assi tranne i (probabilità di eccitazione 1-corpo <n_i>)
+            for i in range(limit):
+                # l'asse del qubit i-esimo è escluso, in questo modo otteniamo la somma delle probabilità
+                # di tutti gli stati mantenendo la separazione 0 - 1 solo per il qubit i-esimo
+                axes_to_sum = tuple(ax for ax in range(n_active) if ax != i)
+                # prendi solo quella di eccitazione (r_idx)
+                single_probs[i] = probs_tensor.sum(axis=axes_to_sum)[r_idx] 
+    
+            # somma su tutti gli assi tranne (i, j) (correlazione 2-corpi <n_i n_j>)
+            for i in range(limit):
+                for j in range(i + 1, limit):
+                    # come prima raggruppiamo le probabilità dei vari stati ottenendo 
+                    # le probabilità per ogni combinazione di eccitazione dei due qubit (i, j)
+                    axes_to_sum = tuple(ax for ax in range(n_active) if ax not in (i, j))
+                    # prendi solo quella di eccitazione di entrambi (r_idx, r_idx)
+                    two_body[i, j] = probs_tensor.sum(axis=axes_to_sum)[r_idx, r_idx]
+    
+        # covarianza quantistica: C_ij = <n_i n_j> - <n_i><n_j>
+        # misuro quanto lo stato di due atomi varia in modo dipendente o indipendente
+        upper_pairs = []
+        for i in range(num_qubits):
+            for j in range(i + 1, num_qubits):
+                cov = two_body[i, j] - (single_probs[i] * single_probs[j])
+                upper_pairs.append(cov)
+    
+        
+        features = np.concatenate([single_probs, np.array(upper_pairs, dtype=np.float32)])
+        return features.tolist()
+
+    @staticmethod
     def simulate_single(x_projected_sample, mask_sample, device, backend_params, waves_size, phase_param_size, 
                         backend_name, noise_model, num_qubits, qubit_positions_embedding_sample, 
-                        qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor):
+                        qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, infrastructure_params):
         
         register = PulserFunction._build_register(
             num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, qubit_positions_embedding_sample
@@ -296,7 +561,7 @@ class PulserFunction():#torch.autograd.Function):
             phase_param_size
         )
 
-        config = PulserFunction.build_sv_config(backend_name, noise_model)
+        config = PulserFunction.build_sv_config(backend_name, noise_model, infrastructure_params)
         backend = SVBackend(sequence=seq, config=config, mimic_qpu=True)
         results = backend.run()
         if hasattr(results, "final_state"):
@@ -324,17 +589,46 @@ class PulserFunction():#torch.autograd.Function):
         return qubit_probs.tolist()
 
     @staticmethod
+    def get_layout(device, backend_params, qubit_positions, infrastructure_params, batch_smiles: list[str], missing_smiles: list[str]):
+        batch_size = qubit_positions.shape[0]
+        num_qubits = backend_params["max_qubits"]
+        qubit_max_origin_distance = backend_params.get("qubit_max_origin_distance", 38)
+        qubit_min_distance = backend_params.get("qubit_min_distance", 5)
+        max_layout_fill_factor = backend_params.get("max_layout_fill_factor", 0.5)
+
+        classical_device = get_optimal_device()
+        is_gpu = classical_device.type in ["cuda", "mps"]
+
+        # Preparazione worker forward indicizzando correttamente il singolo campione [b]
+        qubit_pos_np = qubit_positions.detach().cpu().numpy()
+        if not is_gpu:
+            executor = CPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su CPU (max_workers={executor._max_workers}) ---")
+            outputs = PulserFunction.handle_cpu_get_layout(
+                batch_size, qubit_pos_np, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, batch_smiles, missing_smiles
+            )
+        else:
+            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su GPU (max_workers={gpu_pool._max_workers}) ---")
+            outputs = PulserFunction.handle_gpu_get_layout(
+                batch_size, qubit_pos_np, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params, batch_smiles, missing_smiles
+            )
+
+        return outputs
+
+
+    @staticmethod
     def forward(#ctx, 
-                x_projected, mask, device, backend_name, use_noise, backend_params, waves_size, phase_param_size, qubit_positions):
+                x_projected, mask, device, backend_name, use_noise, backend_params, waves_size, phase_param_size, qubit_positions, infrastructure_params):
         """
         ctx.device_backend = backend_name
         ctx.use_noise = use_noise
         ctx.backend_params = backend_params
+        ctx.qubit_positions = qubit_positions
         ctx.waves_size = waves_size
         ctx.phase_param_size = phase_param_size
         ctx.pulser_device = device
         """
-
         
         if torch.isnan(x_projected).any() or torch.isinf(x_projected).any():
             logger.warning("ATTENZIONE: Trovati NaN o Inf nelle feature proiettate dalla GNN!")
@@ -355,7 +649,7 @@ class PulserFunction():#torch.autograd.Function):
                 trap_depth=100.0
             )
 
-        classical_device = backend.get_optimal_device()
+        classical_device = get_optimal_device()
         is_gpu = classical_device.type in ["cuda", "mps"]
 
         # Preparazione worker forward indicizzando correttamente il singolo campione [b]
@@ -363,16 +657,16 @@ class PulserFunction():#torch.autograd.Function):
         mask_np = mask.detach().cpu().numpy()
         qubit_pos_np = qubit_positions.detach().cpu().numpy()
         if not is_gpu:
-            executor = ExecutorSingleton.get_executor(max_workers=8)
+            executor = CPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
             logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su CPU (max_workers={executor._max_workers}) ---")
             outputs = PulserFunction.handle_cpu_forward(
-                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor
+                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, infrastructure_params
             )
         else:
-            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=4)
+            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
             logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su GPU (max_workers={gpu_pool._max_workers}) ---")
             outputs = PulserFunction.handle_gpu_forward(
-                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool
+                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params
             )
 
         out_tensor = torch.tensor(np.array(outputs), device=x_projected.device, dtype=torch.float32)
@@ -380,7 +674,54 @@ class PulserFunction():#torch.autograd.Function):
         return out_tensor
 
     @staticmethod
-    def handle_cpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor):
+    def handle_cpu_get_layout(batch_size, qubit_pos_np, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, batch_smiles, missing_smiles):
+        tasks = []
+        task_smiles = []
+        layout_dict = {}
+        missing_set = set(missing_smiles)
+        for b in range(batch_size):
+            smi = batch_smiles[b]
+            
+            # calcola solo se è tra i mancanti
+            if smi not in missing_set:
+                continue
+
+            simulate_fn = partial(
+                PulserFunction.map_to_layout,
+                num_qubits=num_qubits,
+                qubit_positions_embedding_sample=qubit_pos_np[b], # Singolo campione coordinate 2D: [num_qubits, 2]
+                qubit_max_origin_distance=qubit_max_origin_distance,
+                qubit_min_distance=qubit_min_distance,
+                max_layout_fill_factor=max_layout_fill_factor
+            )
+            tasks.append(simulate_fn)
+            task_smiles.append(smi)
+
+        # Esecuzione parallela sul batch tramite ThreadPool
+        future_to_idx = {executor.submit(fn): idx for idx, fn in enumerate(tasks)}
+        registers = [None] * batch_size
+        completed = 0
+
+        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
+        try:
+            for future in concurrent.futures.as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                res = future.result()
+                registers[idx] = res
+                completed += 1
+                
+                # Logga l'avanzamento (es. ogni 4 molecole o ad ogni singola molecola)
+                if completed == batch_size:
+                    logger.info(f"[FORWARD] Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(res):.3f}")
+        except Exception as e:
+            logger.error(f"unexpected error: {e}")
+            raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
+        for smi, feat in zip(task_smiles, registers):
+            layout_dict[smi] = feat
+        return layout_dict
+
+    @staticmethod
+    def handle_cpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, infrastructure_params):
         tasks = []
         for b in range(batch_size):
             simulate_fn = partial(
@@ -397,7 +738,8 @@ class PulserFunction():#torch.autograd.Function):
                 qubit_positions_embedding_sample=qubit_pos_np[b], # Singolo campione coordinate 2D: [num_qubits, 2]
                 qubit_max_origin_distance=qubit_max_origin_distance,
                 qubit_min_distance=qubit_min_distance,
-                max_layout_fill_factor=max_layout_fill_factor
+                max_layout_fill_factor=max_layout_fill_factor,
+                infrastructure_params=infrastructure_params
             )
             tasks.append(simulate_fn)
 
@@ -423,11 +765,63 @@ class PulserFunction():#torch.autograd.Function):
         return outputs
 
     @staticmethod
+    def _map_to_layout_worker(kwargs):
+        return PulserFunction.map_to_layout(**kwargs)
+
+    @staticmethod
+    def handle_gpu_get_layout(batch_size,qubit_pos_np, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params, batch_smiles, missing_smiles):
+        missing_set = set(missing_smiles)
+        task_smiles = []
+        
+        tasks_kwargs = []
+        layout_dict = {}
+        for b in range(batch_size):
+            smi = batch_smiles[b]
+
+            # calcola solo se è tra i mancanti
+            if smi not in missing_set:
+                continue
+
+            tasks_kwargs.append(
+                dict(
+                    num_qubits=num_qubits,
+                    qubit_positions_embedding_sample=qubit_pos_np[b],
+                    qubit_max_origin_distance=qubit_max_origin_distance,
+                    qubit_min_distance=qubit_min_distance,
+                    max_layout_fill_factor=max_layout_fill_factor
+                )
+            )
+            task_smiles.append(smi)
+        
+        num_tasks = len(tasks_kwargs)
+        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Layout (Totale: {num_tasks} molecole) ---")
+        try:
+            num_workers = infrastructure_params.get("cpu_max_workers", mp.cpu_count())
+            chunk = max(1, num_tasks // num_workers)
+            registers = list(gpu_pool.map(PulserFunction._map_to_layout_worker, tasks_kwargs, chunksize=chunk))
+            completed = len(registers)
+            if num_tasks > 0:
+                logger.info(f"[FORWARD] Completate {completed}/{num_tasks} molecole ({(completed/num_tasks)*100:.1f}%)")
+            else:
+                logger.warning(f"[FORWARD] nessuna molecola da calcolare in questo batch")
+        except Exception as e:
+            logger.error(f"unexpected error: {e}")
+            raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
+        
+        for smi, feat in zip(task_smiles, registers):
+            layout_dict[smi] = feat
+        return layout_dict
+
+    @staticmethod
+    def _simulate_single_adiabatic_trasformation(kwargs):
+        return PulserFunction.simulate_single_adiabatic_trasformation(**kwargs)
+
+    @staticmethod
     def _simulate_single_worker(kwargs):
         return PulserFunction.simulate_single(**kwargs)
 
     @staticmethod
-    def handle_gpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool):
+    def handle_gpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params):
         tasks_kwargs = [
             dict(
                 x_projected_sample=x_proj_np[b],
@@ -443,13 +837,14 @@ class PulserFunction():#torch.autograd.Function):
                 qubit_max_origin_distance=qubit_max_origin_distance,
                 qubit_min_distance=qubit_min_distance,
                 max_layout_fill_factor=max_layout_fill_factor,
+                infrastructure_params=infrastructure_params
             )
             for b in range(batch_size)
         ]
 
         logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
         try:
-            num_workers = 4
+            num_workers = infrastructure_params.get("cpu_max_workers", mp.cpu_count())
             chunk = max(1, batch_size // num_workers)
             outputs = list(gpu_pool.map(PulserFunction._simulate_single_worker, tasks_kwargs, chunksize=chunk))
             completed = len(outputs)

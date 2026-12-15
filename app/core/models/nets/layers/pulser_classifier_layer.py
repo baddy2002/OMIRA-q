@@ -21,7 +21,12 @@ logger = logging.getLogger("PulserClassifierLayer")
 
 
 class PulserClassifierLayer(nn.Module):
-    def __init__(self, backend_name: str, max_num_nodes: int, num_qubits: int, backend_params: dict, use_hybrid: bool = True, surrogate_net: SurrogatePulserNet = None):
+    def __init__(self, backend_name: str, 
+                 max_num_nodes: int, 
+                 num_qubits: int, 
+                 backend_params: dict, use_hybrid: bool = True, 
+                 surrogate_net: SurrogatePulserNet = None,
+                 infrastructure_params: dict = {}) -> None:
         super().__init__()
         self.backend_name = backend_name
         self.max_num_nodes = max_num_nodes
@@ -29,6 +34,7 @@ class PulserClassifierLayer(nn.Module):
         self.backend_params = backend_params
         self.surrogate_net = surrogate_net
         self.use_hybrid = use_hybrid
+        self.infrastructure_params = infrastructure_params
 
         # flag per il rumore dai parametri passati via YAML
         self.use_noise = backend_params.get("use_noise", False)
@@ -62,5 +68,30 @@ class PulserClassifierLayer(nn.Module):
             return PulserFunction.forward(
                 x_projected, mask, self.device, 
                 self.backend_name, self.use_noise, self.backend_params, 
-                self.waves_size, self.phase_param_size, qubit_positions
+                self.waves_size, self.phase_param_size, qubit_positions, self.infrastructure_params
             )
+
+    def get_layout(self, qubit_positions, batch_smiles: list[str], missing_smiles: list[str]):
+        """
+        Restituisce il layout dei qubit in base alle posizioni fornite.
+        """
+        if qubit_positions is None:
+            raise ValueError("Necessario indicare le posizioni dei qubit")
+        return PulserFunction.get_layout(self.device, self.backend_params, 
+                                         qubit_positions, 
+                                         self.infrastructure_params,
+                                         batch_smiles,
+                                         missing_smiles)
+
+    def apply_adiabatic_trasformation(self, register_dict, batch_smiles: list[str], missing_smiles: list[str]):
+        """
+        Applica la trasformazione adiabatica al modello.
+        """
+        #TODO add noise also there
+        return PulserFunction.apply_adiabatic_trasformation(
+            self.device, 
+            self.backend_params, 
+            register_dict, 
+            self.infrastructure_params,
+            batch_smiles,
+            missing_smiles)

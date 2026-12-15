@@ -17,6 +17,7 @@ class PipelineConfigger:
         self.data_configs: Dict[str, Any] = {}
         self.model_configs: Dict[str, Any] = {}
         self.backend_configs: Dict[str, Any] = {}
+        self.infrastructure_configs: Dict[str, Any] = {}
 
         self._load_all()
 
@@ -35,6 +36,7 @@ class PipelineConfigger:
         self.data_configs: - /configs/data
         self.model_configs - /configs/model
         self.backend_configs - /configs/backend
+        self.infrastructure_configs - /configs/infrastructure
         in un array di dizionari, dove ogni elemento è un file
         """
         # carica configurazione globale
@@ -57,6 +59,12 @@ class PipelineConfigger:
         if backend_dir.exists():
             for yml_file in backend_dir.glob("*.yaml"):
                 self.backend_configs[yml_file.stem] = self._load_yaml(yml_file)
+
+        # carica configurazioni core/configs/infrastructure/*.yml
+        infrastucture_dir = self.config_root / "infrastructure"
+        if infrastucture_dir.exists():
+            for yml_file in infrastucture_dir.glob("*.yaml"):
+                self.infrastructure_configs[yml_file.stem] = self._load_yaml(yml_file)
 
     @property
     def paths(self) -> Dict[str, Path]:
@@ -89,3 +97,48 @@ class PipelineConfigger:
         if backend_name not in self.backend_configs:
             raise KeyError(f"Model config '{backend_name}' non trovata tra: {list(self.backend_configs.keys())}")
         return self.backend_configs[backend_name]    
+
+    def get_infrastructure_config(self, infrastructure_name: str) -> Dict[str, Any]:
+        """
+        Estrae la configurazione legate ad un'infrastruttura specifica.
+        """
+        if infrastructure_name not in self.infrastructure_configs:
+            raise KeyError(f"Infrastructure config '{infrastructure_name}' non trovata tra: {list(self.infrastructure_configs.keys())}")
+        return self.infrastructure_configs[infrastructure_name]    
+
+
+    def get_best_model_config(self) -> Dict[str, Any]:
+        """
+        Estrae la configurazione del modello migliore in assoluto salvata in config.yaml
+        """
+        best_model_path = self.paths["models_output_dir"] / self.paths["best_model_dir"] / self.paths["best_model_config_file"]
+        if not best_model_path.exists():
+            raise FileNotFoundError(f"Best model config file non trovato: {best_model_path}")
+        return self._load_yaml(best_model_path)
+
+    def get_best_backend_config(self) -> Dict[str, Any]:
+        """
+        Estrae la configurazione del backend migliore in assoluto salvata in config.yaml
+        """
+        best_backend_path = self.paths["models_output_dir"] / self.paths["best_model_dir"] / self.paths["best_backend_config_file"]
+        if not best_backend_path.exists():
+            raise FileNotFoundError(f"Best backend config file non trovato: {best_backend_path}")
+        return self._load_yaml(best_backend_path)
+
+    def get_best_data_config(self) -> Dict[str, Any]:
+        """
+        Estrae la configurazione del dataset migliore in assoluto salvata in config.yaml
+        """
+        best_data_path = self.paths["models_output_dir"] / self.paths["best_model_dir"] / self.paths["best_data_config_file"]
+        if not best_data_path.exists():
+            raise FileNotFoundError(f"Best data config file non trovato: {best_data_path}")
+        return self._load_yaml(best_data_path)
+
+    def get_best_infrastructure_config(self) -> Dict[str, Any]:
+        """
+        Estrae la configurazione dell'infrastruttura migliore in assoluto salvata in config.yaml
+        """
+        best_infra_path = self.paths["models_output_dir"] / self.paths["best_model_dir"] / self.paths["best_infrastructure_config_file"]
+        if not best_infra_path.exists():
+            raise FileNotFoundError(f"Best infrastructure config file non trovato: {best_infra_path}")
+        return self._load_yaml(best_infra_path)

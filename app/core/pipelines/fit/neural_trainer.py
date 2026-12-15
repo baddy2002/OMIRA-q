@@ -1,6 +1,7 @@
 # app/core/pipelines/fit/neural_trainer.py
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any, Optional
@@ -40,6 +41,18 @@ class NeuralTrainer:
         self.max_grad_norm = max_grad_norm
         self.ranking_fn = ranking_fn
         self.pos_weight: torch.Tensor | None = None
+        self.best_val_loss = float("inf")
+
+    def state_dict_hash(self) -> str:
+        hasher = hashlib.md5()
+        state = self.model.state_dict()
+        for key in sorted(state.keys()):
+            tensor = state[key].detach().cpu()
+            hasher.update(key.encode("utf-8"))
+            hasher.update(str(tensor.dtype).encode("utf-8"))
+            hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+            hasher.update(tensor.numpy().tobytes())
+        return hasher.hexdigest()[:8]
 
     @torch.no_grad()
     def _compute_pos_weight(self, loader: DataLoader) -> torch.Tensor:
@@ -119,6 +132,40 @@ class NeuralTrainer:
         return np.concatenate(ys, axis=0), np.concatenate(ps, axis=0)
 
 
+
+    def compute_quantum_reservoir(self, loader: DataLoader, valid_smiles: list[str], missing_smiles: list[str]) -> Any:
+        """
+        ritorna il register (posizioni dei qubit) calcolato dal modello, 
+        in base ai dati del loader.
+        """
+        self.model.eval()
+        quantum_out = {}
+        offset = 0
+        for batch in loader:
+            # torch geometric conta i grafi per capire quante molecole ci sono ancora nel batch
+            current_batch_size = batch.num_graphs
+            logger.info(f"test del nuovo metodo per ottenere batch_size: {current_batch_size}")
+            batch_smiles = valid_smiles[offset : offset + current_batch_size]
+            offset += current_batch_size
+
+            batch = batch.to(self.device)
+            register_dict = self.model.get_qubit_positions(batch, batch_smiles, missing_smiles)
+
+            keys = list(register_dict.keys())[:2]
+            s1, s2 = keys[0], keys[1]
+            coords1 = np.array([np.asarray(v, dtype=float) for v in register_dict[s1].qubits.values()])
+            coords2 = np.array([np.asarray(v, dtype=float) for v in register_dict[s2].qubits.values()])
+
+            print("[DEBUG LAYOUT] s1:", s1, "| n_qubits:", len(coords1), "| prime 3 pos:", coords1[:3])
+            print("[DEBUG LAYOUT] s2:", s2, "| n_qubits:", len(coords2), "| prime 3 pos:", coords2[:3])
+            print("[DEBUG LAYOUT] Stessa shape?:", coords1.shape == coords2.shape)
+            if coords1.shape == coords2.shape:
+                print("[DEBUG LAYOUT] Max diff posizioni:", np.max(np.abs(coords1 - coords2)))
+
+            quantum_out.update(self.model.apply_quantum_reservoir(register_dict, batch_smiles, missing_smiles))
+        return quantum_out
+
+
     def train_epoch(self, loader: DataLoader) -> float:
         self.model.train()
         total_loss = 0.0
@@ -166,7 +213,6 @@ class NeuralTrainer:
 
     def fit(self, train_loader: DataLoader, val_loader: DataLoader) -> History:
         history = History()
-        best_val_loss = float("inf")
         patience_counter = 0
         best_model_state = None
 
@@ -204,8 +250,8 @@ class NeuralTrainer:
             )
 
             # Checkpoint e early stopping sulla val loss PESATA
-            if val_loss_w < best_val_loss:
-                best_val_loss = val_loss_w
+            if val_loss_w < self.best_val_loss:
+                self.best_val_loss = val_loss_w
                 patience_counter = 0
                 best_model_state = {k: v.cpu() for k, v in self.model.state_dict().items()}
             else:
