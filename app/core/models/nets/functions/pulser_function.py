@@ -24,7 +24,11 @@ class PulserFunction(torch.autograd.Function):
     log_printed = False
     #TODO: rendere apprendibili? 
     _EPS_POS: float =1e-2
+    _EPS_POS_MIN: float =1e-3
+    _EPS_POS_MAX: float =5e-2
     _EPS_WAVE: float =1e-3
+    _EPS_WAVE_MIN: float =1e-4
+    _EPS_WAVE_MAX: float =5e-1
 
     @staticmethod
     def _build_register(num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, qubit_positions_coords):
@@ -1034,14 +1038,25 @@ class PulserFunction(torch.autograd.Function):
             return grad_x
 
         dims_to_check = active_dims if active_dims is not None else list(range(D))
-        two_eps = 2.0 * eps
 
         for d in dims_to_check:
+            #norma del tensore 
+            vals_d = x_base[:, :, d][active_nodes].abs()
+            if vals_d.numel() > 0:
+                # RMS o 75° percentile per resistere a zeri e outlier
+                scale_d = torch.sqrt((vals_d ** 2).mean()).item()
+            else:
+                scale_d = 1.0
+
+            raw_eps_d = eps * max(scale_d, 1e-2)
+            eps_d = max(PulserFunction._EPS_WAVE_MIN, min(PulserFunction._EPS_WAVE_MAX, raw_eps_d))
+            two_eps = 2.0 * eps_d
+
             x_plus = x_base.clone()
             x_minus = x_base.clone()
 
-            x_plus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] + eps, x_base[:, :, d])
-            x_minus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] - eps, x_base[:, :, d])
+            x_plus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] + eps_d, x_base[:, :, d])
+            x_minus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] - eps_d, x_base[:, :, d])
 
             y_plus = eval_fn(x_plus)
             y_minus = eval_fn(x_minus)
@@ -1061,10 +1076,42 @@ class PulserFunction(torch.autograd.Function):
                     torch.zeros((B, N), dtype=grad_x.dtype, device=grad_x.device),
                 )
             grad_d = grad_x[:, :, d]
-            logger.info(
-                f"[d={d}] |y+ - y-| max={diff_abs.max().item():.3e} mean={diff_abs.mean().item():.3e} | "
-                f"grad_d max={grad_d.abs().max().item():.3e} mean={grad_d.mean().item():.3e}"
-            )
+            # logging esagerato
+            with torch.no_grad():
+                vals_attivi = x_base[:, :, d][active_nodes].abs()
+                if vals_attivi.numel() > 0:
+                    x_min = vals_attivi.min().item()
+                    x_med = vals_attivi.median().item()
+                    x_max = vals_attivi.max().item()
+                else:
+                    x_min = x_med = x_max = 0.0
+
+                diff_flat = diff_abs.reshape(-1)
+                pct_zero = (diff_flat == 0.0).float().mean().item() * 100.0
+                pct_sotto_soglia = (diff_flat < 1e-6).float().mean().item() * 100.0
+                diff_med = diff_flat.median().item()
+
+                rms_grad_out = torch.sqrt((grad_out.float() ** 2).mean()).item()
+                rms_derivata = torch.sqrt((dy_dd.float() ** 2).mean()).item()
+
+                grad_attivi = grad_d[active_nodes]
+                if grad_attivi.numel() > 0:
+                    grad_rms = torch.sqrt((grad_attivi.float() ** 2).mean()).item()
+                    grad_max = grad_attivi.abs().max().item()
+                    grad_mean = grad_attivi.mean().item()
+                else:
+                    grad_rms = grad_max = grad_mean = 0.0
+
+                n_attivi = int(active_nodes.sum().item())
+                logger.info(
+                    f"FD onde [d={d}] attivi={n_attivi}/{active_nodes.numel()} | "
+                    f"scala={scale_d:.2e}, eps_d={eps_d:.2e} | "
+                    f"valore assoluto x: min={x_min:.2e}, mediana={x_med:.2e}, max={x_max:.2e} | "
+                    f"differenza y: media={diff_abs.mean().item():.2e}, mediana={diff_med:.2e}, max={diff_abs.max().item():.2e}, "
+                    f"zeri={pct_zero:.1f}%, sotto_1e-6={pct_sotto_soglia:.1f}% | "
+                    f"rms grad_out={rms_grad_out:.2e}, rms derivata={rms_derivata:.2e} | "
+                    f"gradiente d: media={grad_mean:+.2e}, rms={grad_rms:.2e}, max={grad_max:.2e}"
+                )
         return grad_x
 
 
@@ -1099,24 +1146,31 @@ class PulserFunction(torch.autograd.Function):
             flat_active = torch.ones_like(flat_base, dtype=torch.bool)
 
         grad_flat = torch.zeros_like(flat_base, dtype=grad_out.dtype, device=grad_out.device)
-        two_eps = 2.0 * eps
+        
+        active_vals = flat_base[flat_active].abs()
+        global_scale = torch.quantile(active_vals, 0.75).item() if active_vals.numel() > 0 else 1.0
 
         for p in range(num_params):
             active_p = flat_active[:, p]  # [B]
             if not active_p.any():
                 continue
 
+
+            # scala globale del registro (o per asse) per non far variare eps_p tra atomi
+            eps_p = max(PulserFunction._EPS_POS_MIN, min(PulserFunction._EPS_POS_MAX, eps * max(global_scale, 1e-1)))
+            two_eps = 2.0 * eps_p
+            
             # Costruisci batch +eps e -eps solo dove active_p è True
             pert_plus_flat = flat_base.clone()
             pert_minus_flat = flat_base.clone()
 
-            pert_plus_flat[active_p, p] = flat_base[active_p, p] + eps
-            pert_minus_flat[active_p, p] = flat_base[active_p, p] - eps
+            pert_plus_flat[active_p, p] = flat_base[active_p, p] + eps_p
+            pert_minus_flat[active_p, p] = flat_base[active_p, p] - eps_p
 
             y_plus = eval_fn(pert_plus_flat.reshape(orig_shape))    # [B, 21]
             y_minus = eval_fn(pert_minus_flat.reshape(orig_shape))  # [B, 21]
             diff = (y_plus - y_minus).abs()
-            logger.info(f"differenza tra theta + eps e theta - eps: max={diff.max().item():.6e}, mean={diff.mean().item():.6e}")
+            logger.info(f"differenza tra theta + eps_p e theta - eps_p: max={diff.max().item():.6e}, mean={diff.mean().item():.6e}")
             # d(y) / d(theta_p) -> [B, 21]
             dy_dp = (y_plus - y_minus) / two_eps
 
@@ -1124,6 +1178,35 @@ class PulserFunction(torch.autograd.Function):
             vjp_b = (grad_out * dy_dp).sum(dim=-1)
 
             grad_flat[active_p, p] = vjp_b[active_p]
+            with torch.no_grad():
+                p_vals = flat_base[active_p, p].abs()
+                p_min = p_vals.min().item()
+                p_med = p_vals.median().item()
+                p_max = p_vals.max().item()
+
+                diff_flat = diff.reshape(-1)
+                pct_zero = (diff_flat == 0.0).float().mean().item() * 100.0
+                pct_sotto_soglia = (diff_flat < 1e-6).float().mean().item() * 100.0
+                diff_med = diff_flat.median().item()
+
+                rms_grad_out = torch.sqrt((grad_out.float() ** 2).mean()).item()
+                rms_derivata = torch.sqrt((dy_dp.float() ** 2).mean()).item()
+
+                vjp_attivi = vjp_b[active_p]
+                vjp_rms = torch.sqrt((vjp_attivi.float() ** 2).mean()).item()
+                vjp_max = vjp_attivi.abs().max().item()
+                vjp_mean = vjp_attivi.mean().item()
+
+                n_attivi_b = int(active_p.sum().item())
+                logger.info(
+                    f"FD posizioni [p={p}/{num_params}] campioni_attivi={n_attivi_b}/{batch_size} | "
+                    f"scala_globale={global_scale:.2e}, eps_p={eps_p:.2e} | "
+                    f"valore assoluto theta: min={p_min:.2e}, mediana={p_med:.2e}, max={p_max:.2e} | "
+                    f"differenza y: media={diff.mean().item():.2e}, mediana={diff_med:.2e}, max={diff.max().item():.2e}, "
+                    f"zeri={pct_zero:.1f}%, sotto_1e-6={pct_sotto_soglia:.1f}% | "
+                    f"rms grad_out={rms_grad_out:.2e}, rms derivata={rms_derivata:.2e} | "
+                    f"vjp: media={vjp_mean:+.2e}, rms={vjp_rms:.2e}, max={vjp_max:.2e}"
+                )
 
         return grad_flat.reshape(orig_shape)
         
