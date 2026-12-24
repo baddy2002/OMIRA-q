@@ -13,14 +13,18 @@ from pulser.register import RectangularLatticeLayout
 from pulser.waveforms import CustomWaveform
 import multiprocessing as mp
 
+from app.core.models.nets.layers.chebyshev_transformator import ChebyshevTransformator
 from app.core.utils.backend import get_optimal_device
 from app.core.utils.parallel_utils import CPUProcessPoolSingleton, GPUProcessPoolSingleton
 
 logger = logging.getLogger("PulserFunction")
 
 
-class PulserFunction():#torch.autograd.Function):
+class PulserFunction(torch.autograd.Function):
     log_printed = False
+    #TODO: rendere apprendibili? 
+    _EPS_POS: float =1e-2
+    _EPS_WAVE: float =1e-3
 
     @staticmethod
     def _build_register(num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, qubit_positions_coords):
@@ -229,7 +233,7 @@ class PulserFunction():#torch.autograd.Function):
             full_det = np.concatenate(all_dets)
 
             # sfasamento tra nodi consecutivi senza salti artificiali di 2*pi
-            '''
+            '''cl
             unwrapped_node_phases = np.unwrap(all_phases)
             phase_diffs = np.diff(unwrapped_node_phases, prepend=unwrapped_node_phases[0])
 
@@ -618,59 +622,37 @@ class PulserFunction():#torch.autograd.Function):
 
 
     @staticmethod
-    def forward(#ctx, 
-                x_projected, mask, device, backend_name, use_noise, backend_params, waves_size, phase_param_size, qubit_positions, infrastructure_params):
-        """
-        ctx.device_backend = backend_name
+    def forward(ctx, 
+                x_projected, mask, device, backend_name, use_noise, backend_params, waves_size, phase_param_size, qubit_positions, infrastructure_params, cheby_transformator):
+
+        ctx.backend_name = backend_name
         ctx.use_noise = use_noise
         ctx.backend_params = backend_params
-        ctx.qubit_positions = qubit_positions
         ctx.waves_size = waves_size
         ctx.phase_param_size = phase_param_size
-        ctx.pulser_device = device
-        """
+        ctx.device = device
+        ctx.infrastructure_params = infrastructure_params
+        ctx.cheby_transformator = cheby_transformator
         
         if torch.isnan(x_projected).any() or torch.isinf(x_projected).any():
             logger.warning("ATTENZIONE: Trovati NaN o Inf nelle feature proiettate dalla GNN!")
-        
-        batch_size = x_projected.shape[0]
-        num_qubits = backend_params["max_qubits"]
-        qubit_max_origin_distance = backend_params.get("qubit_max_origin_distance", 38)
-        qubit_min_distance = backend_params.get("qubit_min_distance", 5)
-        max_layout_fill_factor = backend_params.get("max_layout_fill_factor", 0.5)
-        
-        noise_model = None
-        if backend_name == 'neutral_atom_sim' and use_noise:
-            noise_model = NoiseModel(
-                state_prep_error=0.01,
-                dephasing_rate=0.05,
-                temperature=10.0,
-                trap_waist=1.0,
-                trap_depth=100.0
-            )
 
         classical_device = get_optimal_device()
         is_gpu = classical_device.type in ["cuda", "mps"]
+        ctx.is_gpu = is_gpu
 
-        # Preparazione worker forward indicizzando correttamente il singolo campione [b]
-        x_proj_np = x_projected.detach().cpu().numpy()
-        mask_np = mask.detach().cpu().numpy()
-        qubit_pos_np = qubit_positions.detach().cpu().numpy()
-        if not is_gpu:
-            executor = CPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
-            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su CPU (max_workers={executor._max_workers}) ---")
-            outputs = PulserFunction.handle_cpu_forward(
-                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, infrastructure_params
-            )
-        else:
-            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
-            logger.info(f"--- [FORWARD QPU/SIM] Esecuzione parallela su GPU (max_workers={gpu_pool._max_workers}) ---")
-            outputs = PulserFunction.handle_gpu_forward(
-                batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params
-            )
+        out_tensor = PulserFunction._compute_forward_detached(
+                    x_projected=x_projected,
+                    mask=mask,
+                    qubit_positions=qubit_positions,
+                    ctx=ctx,
+                    is_forward=True,
+                    cheby_transformator=cheby_transformator
+                )
 
-        out_tensor = torch.tensor(np.array(outputs), device=x_projected.device, dtype=torch.float32)
-        #ctx.save_for_backward(x_projected, mask, qubit_positions, out_tensor)
+        ctx.save_for_backward(x_projected.detach(), mask.detach(), qubit_positions.detach())
+        ctx.target_dtype = out_tensor.dtype
+        ctx.target_device = out_tensor.device
         return out_tensor
 
     @staticmethod
@@ -721,7 +703,7 @@ class PulserFunction():#torch.autograd.Function):
         return layout_dict
 
     @staticmethod
-    def handle_cpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, infrastructure_params):
+    def handle_cpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, infrastructure_params, is_forward):
         tasks = []
         for b in range(batch_size):
             simulate_fn = partial(
@@ -748,7 +730,9 @@ class PulserFunction():#torch.autograd.Function):
         outputs = [None] * batch_size
         completed = 0
 
-        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
+        logging_string = "[FORWARD QPU/SIM]" if is_forward else "[BACKWARD QPU/SIM]"
+
+        logger.info(f"--- {logging_string} Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
         try:
             for future in concurrent.futures.as_completed(future_to_idx):
                 idx = future_to_idx[future]
@@ -758,7 +742,7 @@ class PulserFunction():#torch.autograd.Function):
                 
                 # Logga l'avanzamento (es. ogni 4 molecole o ad ogni singola molecola)
                 if completed == batch_size:
-                    logger.info(f"[FORWARD] Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(res):.3f}")
+                    logger.info(f"{logging_string} Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(res):.3f}")
         except Exception as e:
             logger.error(f"unexpected error: {e}")
             raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
@@ -821,7 +805,7 @@ class PulserFunction():#torch.autograd.Function):
         return PulserFunction.simulate_single(**kwargs)
 
     @staticmethod
-    def handle_gpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params):
+    def handle_gpu_forward(batch_size, x_proj_np, mask_np, qubit_pos_np, device, backend_params, waves_size, phase_param_size, backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, infrastructure_params, is_forward):
         tasks_kwargs = [
             dict(
                 x_projected_sample=x_proj_np[b],
@@ -842,14 +826,16 @@ class PulserFunction():#torch.autograd.Function):
             for b in range(batch_size)
         ]
 
-        logger.info(f"--- [FORWARD QPU/SIM] Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
+        logging_string = "[FORWARD QPU/SIM]" if is_forward else "[BACKWARD QPU/SIM]"
+        
+        logger.info(f"--- {logging_string} Inizio simulazione Batch (Totale: {batch_size} molecole) ---")
         try:
             num_workers = infrastructure_params.get("cpu_max_workers", mp.cpu_count())
             chunk = max(1, batch_size // num_workers)
             outputs = list(gpu_pool.map(PulserFunction._simulate_single_worker, tasks_kwargs, chunksize=chunk))
             completed = len(outputs)
             last_res = outputs[-1]
-            logger.info(f"[FORWARD] Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(last_res):.3f}")
+            logger.info(f"{logging_string} Completate {completed}/{batch_size} molecole ({(completed/batch_size)*100:.1f}%) | Ultimo mean_prob: {np.mean(last_res):.3f}")
         except Exception as e:
             logger.error(f"unexpected error: {e}")
             raise RuntimeError(f"errore inaspettato nel forward pass del layer di classificazione pulser:  {e}")
@@ -955,3 +941,245 @@ class PulserFunction():#torch.autograd.Function):
         inner_prod = np.vdot(psi_A, psi_B)
         fidelity = np.abs(inner_prod) ** 2
         return float(fidelity)
+
+    @staticmethod
+    def _eval_forward_detached( 
+            x_projected: torch.Tensor,
+            mask: torch.Tensor | None,
+            qubit_positions: torch.Tensor | None,
+            ctx
+    ) -> torch.Tensor:
+        """
+        Esegue il forward fisico senza grafo autograd e restituisce un tensore su device/dtype di grad_out.
+        """
+        with torch.no_grad():
+           out = PulserFunction._compute_forward_detached(
+                    x_projected=x_projected,
+                    mask=mask,
+                    qubit_positions=qubit_positions,
+                    ctx=ctx,
+                    is_forward=False,
+                    cheby_transformator=ctx.cheby_transformator
+                )
+        if not isinstance(out, torch.Tensor):
+            out = torch.as_tensor(out, dtype=ctx.target_dtype, device=ctx.target_device)
+        return out
+
+
+    @staticmethod
+    def _compute_forward_detached(
+        x_projected: torch.Tensor,
+        mask: torch.Tensor | None,
+        qubit_positions: torch.Tensor | None,
+        ctx,
+        is_forward: bool = True,
+        cheby_transformator: ChebyshevTransformator = None
+    ) -> torch.Tensor:
+        x_projected = cheby_transformator.compute_waves_from_param(x_projected=x_projected)
+        batch_size = x_projected.shape[0]
+        num_qubits = ctx.backend_params["max_qubits"]
+        qubit_max_origin_distance = ctx.backend_params.get("qubit_max_origin_distance", 38)
+        qubit_min_distance = ctx.backend_params.get("qubit_min_distance", 5)
+        max_layout_fill_factor = ctx.backend_params.get("max_layout_fill_factor", 0.5)
+
+        noise_model = None
+        if ctx.backend_name == 'neutral_atom_sim' and ctx.use_noise:
+            noise_model = NoiseModel(
+                state_prep_error=0.01,
+                dephasing_rate=0.05,
+                temperature=10.0,
+                trap_waist=1.0,
+                trap_depth=100.0
+            )
+
+        # preparazione worker forward indicizzando correttamente il singolo campione [b]
+        x_proj_np = x_projected.detach().cpu().numpy()
+        mask_np = mask.detach().cpu().numpy()
+        qubit_pos_np = qubit_positions.detach().cpu().numpy()
+
+        logging_string = "[FORWARD QPU/SIM]" if is_forward else "[BACKWARD QPU/SIM]"
+        
+        if not ctx.is_gpu:
+            executor = CPUProcessPoolSingleton.get_executor(max_workers=ctx.infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            
+            logger.info(f"--- {logging_string} Esecuzione parallela su CPU (max_workers={executor._max_workers}) ---")
+            outputs = PulserFunction.handle_cpu_forward(
+                batch_size, x_proj_np, mask_np, qubit_pos_np, ctx.device,  ctx.backend_params, ctx.waves_size, ctx.phase_param_size, ctx.backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, executor, ctx.infrastructure_params, is_forward
+            )
+        else:
+            gpu_pool = GPUProcessPoolSingleton.get_executor(max_workers=ctx.infrastructure_params.get("cpu_max_workers", mp.cpu_count()))
+            logger.info(f"--- {logging_string} Esecuzione parallela su GPU (max_workers={gpu_pool._max_workers}) ---")
+            outputs = PulserFunction.handle_gpu_forward(
+                batch_size, x_proj_np, mask_np, qubit_pos_np, ctx.device, ctx.backend_params, ctx.waves_size, ctx.phase_param_size, ctx.backend_name, noise_model, num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, gpu_pool, ctx.infrastructure_params, is_forward
+            )
+
+        out_tensor = torch.tensor(np.array(outputs), device=x_projected.device, dtype=torch.float32)
+        return out_tensor
+
+    @staticmethod
+    def _central_diff_x_projected(
+        x_base: torch.Tensor,      # [B, N, D]
+        grad_out: torch.Tensor,    # [B, N, 21] oppure [B, 21]
+        mask: torch.Tensor,        # [B, N] bool
+        eps: float,
+        eval_fn,                   # accetta [B, N, D] -> stessa shape di out
+        active_dims: list[int] | None = None,
+    ) -> torch.Tensor:
+        B, N, D = x_base.shape
+        logger.info(f"shape di x_base: {x_base.shape}")
+        grad_x = torch.zeros_like(x_base, dtype=grad_out.dtype, device=grad_out.device)
+        active_nodes = mask.to(device=x_base.device, dtype=torch.bool)  # [B, N]
+
+        if not active_nodes.any():
+            return grad_x
+
+        dims_to_check = active_dims if active_dims is not None else list(range(D))
+        two_eps = 2.0 * eps
+
+        for d in dims_to_check:
+            x_plus = x_base.clone()
+            x_minus = x_base.clone()
+
+            x_plus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] + eps, x_base[:, :, d])
+            x_minus[:, :, d] = torch.where(active_nodes, x_base[:, :, d] - eps, x_base[:, :, d])
+
+            y_plus = eval_fn(x_plus)
+            y_minus = eval_fn(x_minus)
+            diff_abs = (y_plus - y_minus).abs()
+            
+            # dy_dd ha la stessa shape di y_plus / grad_out
+            dy_dd = (y_plus - y_minus) / two_eps
+            vjp = (grad_out * dy_dd).sum(dim=-1)  # [B, N] se out è [B, N, 21]
+
+            if vjp.shape == active_nodes.shape:
+                grad_x[:, :, d] = torch.where(active_nodes, vjp, torch.zeros_like(vjp))
+            else:
+                # Se out è aggregato per molecola [B, 21], vjp ha shape [B]
+                grad_x[:, :, d] = torch.where(
+                    active_nodes,
+                    vjp.unsqueeze(1).expand(B, N),
+                    torch.zeros((B, N), dtype=grad_x.dtype, device=grad_x.device),
+                )
+            grad_d = grad_x[:, :, d]
+            logger.info(
+                f"[d={d}] |y+ - y-| max={diff_abs.max().item():.3e} mean={diff_abs.mean().item():.3e} | "
+                f"grad_d max={grad_d.abs().max().item():.3e} mean={grad_d.mean().item():.3e}"
+            )
+        return grad_x
+
+
+    @staticmethod
+    def _central_diff_tensor(
+        base_tensor: torch.Tensor,
+        grad_out: torch.Tensor,
+        eps: float,
+        eval_fn,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Perturba in parallelo tutti i B campioni per ciascun parametro `m` in `0..M-1`.
+        Richiede 2 * M chiamate a `eval_fn` (ciascuna su batch completo [B, ...]),
+        invece di 2 * B * M chiamate.
+        """
+        logger.info(f"base_tensor: {base_tensor.shape}")
+        logger.info(f"grad_out tensor: {grad_out.shape}")
+
+        orig_shape = base_tensor.shape
+        batch_size = orig_shape[0]
+        flat_base = base_tensor.reshape(batch_size, -1)  # [B, M]
+        num_params = flat_base.shape[1]
+
+        if mask is not None:
+            if mask.shape != orig_shape:
+                raise ValueError(
+                    f"Shape mismatch: mask.shape={mask.shape} != base_tensor.shape={orig_shape}"
+                )
+            flat_active = mask.reshape(batch_size, -1).to(device=flat_base.device, dtype=torch.bool)
+        else:
+            flat_active = torch.ones_like(flat_base, dtype=torch.bool)
+
+        grad_flat = torch.zeros_like(flat_base, dtype=grad_out.dtype, device=grad_out.device)
+        two_eps = 2.0 * eps
+
+        for p in range(num_params):
+            active_p = flat_active[:, p]  # [B]
+            if not active_p.any():
+                continue
+
+            # Costruisci batch +eps e -eps solo dove active_p è True
+            pert_plus_flat = flat_base.clone()
+            pert_minus_flat = flat_base.clone()
+
+            pert_plus_flat[active_p, p] = flat_base[active_p, p] + eps
+            pert_minus_flat[active_p, p] = flat_base[active_p, p] - eps
+
+            y_plus = eval_fn(pert_plus_flat.reshape(orig_shape))    # [B, 21]
+            y_minus = eval_fn(pert_minus_flat.reshape(orig_shape))  # [B, 21]
+            diff = (y_plus - y_minus).abs()
+            logger.info(f"differenza tra theta + eps e theta - eps: max={diff.max().item():.6e}, mean={diff.mean().item():.6e}")
+            # d(y) / d(theta_p) -> [B, 21]
+            dy_dp = (y_plus - y_minus) / two_eps
+
+            # VJP per ciascun campione b del batch -> [B]
+            vjp_b = (grad_out * dy_dp).sum(dim=-1)
+
+            grad_flat[active_p, p] = vjp_b[active_p]
+
+        return grad_flat.reshape(orig_shape)
+        
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        grad_out = grad_outputs[0]      # shape: [..., 21]
+        x_projected, mask, qubit_positions = ctx.saved_tensors
+
+        
+        # calcola i gradienti (via differenze finite centrali)
+        # rispetto agli input differenziabili: x_projected e qubit_positions
+        grad_x_projected = None
+        if ctx.needs_input_grad[0]:
+            grad_x_projected = PulserFunction._central_diff_x_projected(
+                x_base=x_projected,
+                grad_out=grad_out,
+                eps=PulserFunction._EPS_WAVE,
+                eval_fn=lambda x_pert: PulserFunction._eval_forward_detached(
+                    x_projected=x_pert,
+                    mask=mask,
+                    qubit_positions=qubit_positions,
+                    ctx=ctx,
+                ),
+                 mask=mask,
+            )
+        else:
+            logger.error(f"x_projected doesn't need gradient!")
+
+        grad_qubit_positions = None
+        if ctx.needs_input_grad[8]:
+            grad_qubit_positions = PulserFunction._central_diff_tensor(
+               base_tensor=qubit_positions,
+                grad_out=grad_out,
+                eps=PulserFunction._EPS_POS,
+                eval_fn=lambda pos_pert: PulserFunction._eval_forward_detached(
+                    x_projected=x_projected,
+                    mask=mask,
+                    qubit_positions=pos_pert,
+                    ctx=ctx,
+                ),
+                mask=None,
+            )
+        else:
+            logger.error(f"qubit_positions doesn't need gradient")
+
+        # stessa lunghezza degli argomenti di forward 
+        return (
+            grad_x_projected,       # x_projected
+            None,                   # mask
+            None,                   # device 
+            None,                   # backend_name
+            None,                   # use_noise
+            None,                   # backend_params
+            None,                   # waves_size
+            None,                   # phase_param_size
+            grad_qubit_positions,   # qubit_positions
+            None,                    # infrastructure_params
+            None                    # cheby_transformator
+        )

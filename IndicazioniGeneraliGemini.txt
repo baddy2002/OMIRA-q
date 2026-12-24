@@ -1,0 +1,59 @@
+Nota rapida sui numeri che hai incollato: `mean_prob: 0.004` e `|y+ - y-|` tra `3.7e-9` (`d=0`) e `9.1e-5` (`d=1`) non sono necessariamente "morti", ma sono molto piccoli (sul `d=0` sei praticamente al rumore numerico, quindi occhio a non sovrainterpretare un singolo batch).
+
+Ecco l'handoff aggiornato al `18 dicembre 2026`, pronto da incollare in caso di reset:
+
+---
+
+# HANDOFF CONTESTO PROGETTO — HYBRID QML (PULSER / EMU-SV + GATv2) SU DATASET NCI
+
+## 1. Obiettivo e stato del piano (a–g)
+
+* **Obiettivo:** modello ibrido classico-quantistico (`GATv2` + layer quantistico `Pulser` / `emu-sv`) per predizione di proprietà molecolari sul dataset NCI, con **backward end-to-end** reale (senza `.detach()` sul ramo ottimizzato o feature statiche precalcolate) e mappatura differenziabile su griglia discreta.
+* **Stato attuale (punti a–g):**
+* **a. [FATTO E AGGIORNATO]** Creazione toy dataset da `molecules.parquet` (colonna `split`): aggiornato per includere **tutte e 3 le parti** (`train` = 204, `eval` = 52 dallo split `eval` / `n_test`, `test` = 52) così da evitare `ys`/`ps` vuoti in `collect_predictions` sul validation/eval loader.
+* **b. [IN CORSO / RISTRUTTURATO]** `PulserFunction` eredita da `torch.autograd.Function` con FD centrali (`_central_diff_x_projected`) su `emu-sv`. **Novità del 18/12:** spostata la trasformazione di Chebyshev + normalizzazioni/attivazioni in `ChebyshevTransformator` (passato esplicitamente da `GATv2` → `PulserClassifierLayer` → `PulserFunction.apply` via `ctx.cheby_transformator`), così `GATv2.compute_coeffs` emette i coefficienti compatti e `PulserFunction` ricostruisce le onde prima del `.detach()` verso `emu-sv`. Test rapido interrotto per attendere il baseline (epoca 10+) con perturbazione su tutti i campioni della wave.
+* **Ancora da completare in (b) / (c) / (d):**
+* Completare/rifinire l'integrazione di **Gumbel-Softmax (`hard=True`, STE)** per la mappatura discreta delle coordinate `qubit_positions` (`[B, Q, 2]`) sui siti della griglia (`RectangularLatticeLayout`, passo `6.0` µm).
+* Confronto quantitativo *baseline (FD su wave completa)* vs *FD su coefficienti Chebyshev* (metriche + wall-clock time).
+* Verificare il `logger.info` dentro il loop `for d in dims_to_check` (attualmente stampava solo l'ultimo `d`) e capire perché `d=0` ha `|y+ - y-|` ~ `3.7e-9` mentre `d=1, 2` sono ~ `1e-5`–`9e-5`.
+
+
+* **c.** Validazione completa del gradiente sul toy dataset.
+* **d.** Test sul dataset reale completo (attenzione a tempi/costi su CPU/GPU/cluster come Leonardo).
+* **e–g.** Quantum Geometric Tensor (QGT / Fubini-Study) con regolarizzazione: implementazione, test su toy dataset, test su dataset reale a parità di seed e split.
+
+
+
+## 2. Architettura, forme dei tensori e parametri attuali
+
+* **File principali:** `app/core/features/chebyshev_utils.py` (`ChebyshevTransformator`), `app/core/models/nets/functions/pulser_function.py`, `app/core/features/quantum_fingerprint.py`, `app/core/pipelines/fit/neural_trainer.py`, `app/scripts/03_classical_train_and_compare.py` (e script di creazione toy dataset).
+* **Flusso onde / coefficienti:**
+* `GATv2.define_waves_form()` istanzia `self.cheby_transformator = ChebyshevTransformator(waves_size, waves_param, max_amplitude, max_detuning, phase_param_size)`.
+* `GATv2.compute_coeffs(x_dense, mask)` proietta con `node_feature_projector`, applica `mask` e restituisce i coefficienti (`x_base` nell'ultimo test: `[64, 20, 7]`).
+* `ChebyshevTransformator` (sottomodulo registrato in `GATv2`, passato esplicitamente a `PulserFunction`) gestisce `cheby_basis`, `compute()` (con `matmul` su `basis.T`, equivalente a `einsum("...k,wk->...w")`), `amp_norm`, `det_norm` (in test con `elementwise_affine=False` per evitare pesi non aggiornati dal FD quantistico) e attivazioni fisiche (`sigmoid * max_amplitude`, `tanh * max_detuning`, `tanh * 6.28` per evitare eccezioni hardware/backend).
+* Dentro `_compute_forward_detached`, `cheby_transformator.compute_waves_from_param(...)` espande i coefficienti prima del `.detach()` verso NumPy/`emu-sv`.
+
+
+* **Coordinate qubit:** `qubit_positions` di forma `[B, Q, 2]` (`(x, y)` in µm su griglia discreta, es. passo `6.0` µm).
+* **Attributi di classe / costanti:** `_EPS_POS` e `_EPS_WAVE` come `float` (senza virgola finale). Rimossa l'idea di inizializzare `_CHEBY_TRANSFORMATOR` in `PulserFunction.__init__` (non chiamato da `autograd.Function`).
+* **Output quantistico:** vettore di `21` elementi (`single_probs` + `upper_pairs` su 6 qubit).
+* **Ultimo snapshot log (18/12/2026, parziale/interrotto):** `x_base` `[64, 20, 7]`, ~1–1.1s per batch di 64 molecole su GPU (`max_workers=4`), `mean_prob ~ 0.004`, `grad_d` ~ `1.6e-9` (`d=0`), `6.05e-5` (`d=1`), `2.17e-5` (`d=2`).
+
+## 3. Bug risolti, scoperte recenti e trappole note
+
+* **Virgola finale su `_EPS_POS` / `_EPS_WAVE`:** creava tuple e rompeva `2.0 * eps`.
+* **`mask` vs `x_projected`:** `[B, 20]` vs `[B, 20, D]`.
+* **`np.max(torch_tensor)`:** usare `.abs().max().item()`.
+* **`collect_predictions` con `ValueError`:** risolto includendo `eval` nel toy dataset.
+* **`PulserFunction.__init__` & attributi `ChebyshevTransformator`:** risolti gli `AttributeError` passando `cheby_transformator` esplicitamente e allineando i parametri in `__init__`.
+* **Trappola `backward` vs `LayerNorm`:** il FD su `x_base` stima il gradiente rispetto ai coefficienti, **non** fa autograd attraverso `emu-sv` verso `amp_norm`/`det_norm` (da cui la scelta di testare `elementwise_affine=False` per il confronto; **non** rendere apprendibile `eps` con FD rumorose finché il segnale non è stabile).
+* **Trappola `save_for_backward` vs `ctx.attr`:** salvare i tensori in `ctx.save_for_backward` (prima di eventuali mutazioni in-place) per il version tracking; allineare sempre il `return` di `backward` 1-a-1 agli argomenti di `forward` (incluso `None` per `cheby_transformator`).
+* **Trappola log nel loop FD:** verificare che `logger.info` stia *dentro* `for d in dims_to_check` per non vedere solo l'ultimo `d`.
+* **Regole già fissate:** `.detach()` solo verso NumPy/`emu-sv`; `dt` in `emu-sv` resta una leva chiave per i tempi.
+
+## 4. Come lavorare in questa chat
+
+* Rispondere in italiano, in modo diretto, tecnico e concreto.
+* Procedere in ordine su **b → c → d → e → f → g**, andando a fondo sulle cause fisiche/numeriche dei log e dei tempi prima di passare al dataset completo o al QGT.
+
+---

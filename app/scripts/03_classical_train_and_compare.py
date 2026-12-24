@@ -716,7 +716,7 @@ def main():
     runs_dir = paths["models_output_dir"] / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
 
-    parquet_file = paths["preprocessed_input_dir"] / "molecules.parquet"
+    parquet_file = paths["preprocessed_input_dir"] / paths["dataset_file_name"]
     if not parquet_file.exists():
         raise FileNotFoundError(f"File parquet non trovato: {parquet_file}. Esegui prima lo Step 02.")
 

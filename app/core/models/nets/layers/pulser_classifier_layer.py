@@ -8,6 +8,7 @@ from pulser.devices import AnalogDevice
 
 from app.core.models.nets.functions.hybrid_pulser_function import HybridPulserFunction
 from app.core.models.nets.functions.pulser_function import PulserFunction
+from app.core.models.nets.layers.chebyshev_transformator import ChebyshevTransformator
 from app.core.models.nets.surrogate_pulser import SurrogatePulserNet
 
 stream_handler = logging.StreamHandler(sys.stdout)
@@ -26,7 +27,8 @@ class PulserClassifierLayer(nn.Module):
                  num_qubits: int, 
                  backend_params: dict, use_hybrid: bool = True, 
                  surrogate_net: SurrogatePulserNet = None,
-                 infrastructure_params: dict = {}) -> None:
+                 infrastructure_params: dict = {}, 
+                 cheby_transformator: ChebyshevTransformator = None) -> None:
         super().__init__()
         self.backend_name = backend_name
         self.max_num_nodes = max_num_nodes
@@ -35,7 +37,8 @@ class PulserClassifierLayer(nn.Module):
         self.surrogate_net = surrogate_net
         self.use_hybrid = use_hybrid
         self.infrastructure_params = infrastructure_params
-
+        self.cheby_transformator=cheby_transformator
+                    
         # flag per il rumore dai parametri passati via YAML
         self.use_noise = backend_params.get("use_noise", False)
         self.min_amplitude = backend_params.get("min_amplitude", 0.0)
@@ -65,10 +68,11 @@ class PulserClassifierLayer(nn.Module):
                 self.waves_size, self.phase_param_size, qubit_positions
             ) 
         else :
-            return PulserFunction.forward(
+            return PulserFunction.apply(
                 x_projected, mask, self.device, 
                 self.backend_name, self.use_noise, self.backend_params, 
-                self.waves_size, self.phase_param_size, qubit_positions, self.infrastructure_params
+                self.waves_size, self.phase_param_size, qubit_positions, 
+                self.infrastructure_params, self.cheby_transformator
             )
 
     def get_layout(self, qubit_positions, batch_smiles: list[str], missing_smiles: list[str]):

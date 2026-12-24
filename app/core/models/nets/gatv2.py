@@ -8,6 +8,7 @@ import sys
 from torch_geometric.nn import GATv2Conv, global_mean_pool, global_max_pool
 from torch_geometric.utils import to_dense_batch
 from app.core.configs.configger import PipelineConfigger
+from app.core.models.nets.layers.chebyshev_transformator import ChebyshevTransformator
 from app.core.models.nets.layers.pulser_classifier_layer import PulserClassifierLayer
 from app.core.models.nets.surrogate_pulser import SurrogatePulserNet
 
@@ -101,10 +102,6 @@ class GATv2Net(nn.Module):
             # LayerNorm per stabilizzare la scala delle feature della GNN
             self.feature_norm = nn.LayerNorm(node_embedding_dim)
 
-            # applicate dopo le onde cheby quindi waves_size
-            self.amp_norm = nn.LayerNorm(self.waves_size)
-            self.det_norm = nn.LayerNorm(self.waves_size)
-
             # layer di proiezione che adatta output GNN 
             # ai parametri di controllo richiesti da Pulser
             self.node_feature_projector = nn.Linear(node_embedding_dim, self.params_per_node)
@@ -135,7 +132,8 @@ class GATv2Net(nn.Module):
                 backend_params=self.quantum_params_config,
                 use_hybrid=use_hybrid,
                 surrogate_net=surrogate_net,
-                infrastructure_params=infrastructure_params
+                infrastructure_params=infrastructure_params,
+                cheby_transformator=self.cheby_transformator
             )
 
             #multi label head 
@@ -162,30 +160,11 @@ class GATv2Net(nn.Module):
             self.feature_norm = nn.LayerNorm(node_embedding_dim)
 
             #TODO: da completare come per neutral_atom
-            
+
     def define_waves_form(self):
-        """
-        Inizializza la base di Chebyshev per la costruzione delle forme d'onda temporali.
-        Da chiamare nell'__init__.
-        """
-        # tempo normalizzato da [0, 1] a [-1, 1] per Chebyshev
-        t = torch.linspace(0, 1, self.waves_size)
-        x = 2.0 * t - 1.0
-        
-        # matrice di base di Chebyshev [waves_size, waves_param]
-        cheby_basis = torch.zeros(self.waves_size, self.waves_param)
-        cheby_basis[:, 0] = 1.0  # T_0(x) = 1
-        if self.waves_param > 1:
-            cheby_basis[:, 1] = x  # T_1(x) = x
-        if self.waves_param > 2:
-            for k in range(2, self.waves_param):
-                # relazione di ricorrenza: T_k(x) = 2x * T_{k-1}(x) - T_{k-2}(x)
-                cheby_basis[:, k] = 2.0 * x * cheby_basis[:, k-1] - cheby_basis[:, k-2]
-
-        # buffer per farlo spostare eventualmente su GPU insieme al modello
-        self.register_buffer('cheby_basis', cheby_basis)
-
-    def compute_waves_from_param(self, x_dense: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        self.cheby_transformator = ChebyshevTransformator(self.waves_size, self.waves_param, self.max_amplitude, self.max_detuning, self.phase_param_size)    
+    
+    def compute_coeffs(self, x_dense: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """
         Crea le onde a partire dalle feature dei nodi o da parametri passati in input,
         sfruttando la stessa identica logica utilizzata nel forward del modello.
@@ -212,33 +191,13 @@ class GATv2Net(nn.Module):
             x_projected = self.node_feature_projector(x_dense)
             x_projected = x_projected * mask.unsqueeze(-1).float()
             
-            # chunking del tensore PyTorch
-            amp_coeffs = x_projected[..., : self.waves_param]                     
-            det_coeffs = x_projected[..., self.waves_param : 2 * self.waves_param]     
-            phase_raw = x_projected[..., 2 * self.waves_param : 2 * self.waves_param + self.phase_param_size]
-
-            # costruzione bin temporali tramite Chebyshev
-            # matmul tra [..., 4] e [16, 4].T -> [..., 16]
-            amp_raw_bins = torch.matmul(amp_coeffs, self.cheby_basis.T)
-            det_raw_bins = torch.matmul(det_coeffs, self.cheby_basis.T)
-  
-            # normalizzare non ha senso se le features hanno domini diversi
-            amp_raw_bins = self.amp_norm(amp_raw_bins)
-            det_raw_bins = self.det_norm(det_raw_bins)
-            # attivazioni fisiche corrette mantenendo il grafo di PyTorch
-            amp_act = torch.sigmoid(amp_raw_bins) * self.max_amplitude  # positiva [0, max_amp]
-            
-            #amp_act = F.relu(abs(amp_raw_bins))
-            det_act = torch.tanh(det_raw_bins) * self.max_detuning   # simmetrica [-max_det, +max_det]
-            phase_act = torch.tanh(phase_raw) * 6.28 # Angolare [-2pi, +2pi] 
-
-            # unisci i tensori attivati
-            x_projected = torch.cat([amp_act, det_act, phase_act], dim=-1)
         else: 
             raise ValueError(f"Numero di parametri deve essere minore di 3 o divisibile per 4")
+
+            #gat calcola solo i coefficienti
             
         return x_projected
-
+    
     def compute_position_embeddings(self, graph_out):
                 
         # posizioni dei qubits per il batch, ha già RELU dentro
@@ -297,7 +256,7 @@ class GATv2Net(nn.Module):
         else:
             
             qubit_positions = self.compute_position_embeddings(graph_out)
-            x_projected = self.compute_waves_from_param(
+            x_projected = self.compute_coeffs(
                 x_dense=x_dense, 
                 mask=mask
             )

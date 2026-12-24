@@ -13,6 +13,7 @@ paths:
   best_backend_config_file: "backend_config.yaml"
   best_data_config_file: "data_config.yaml"
   best_infrastructure_config_file: "infrastructure_config.yaml"
+  dataset_file_name: "molecules.parquet"
 
 datasets:
   nci60: "app/core/configs/data/nci.yaml"

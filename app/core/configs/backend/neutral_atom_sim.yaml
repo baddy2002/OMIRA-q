@@ -7,12 +7,11 @@ params:
   max_detuning: 25
   min_detuning_feat: -6.28
   max_detuning_feat: 6.28
-  waves_size: 32
+  waves_size: 32                #before: 32
   warmup_epochs: 9999
   waves_param: 3
   phase_param_size: 1
   qubit_min_distance: 5         # us
   qubit_max_origin_distance: 38        # us
   max_layout_fill_factor: 0.5
-  position_param_size: 0
   max_qubits: 6
