@@ -12,9 +12,12 @@ from pulser.waveforms import BlackmanWaveform, RampWaveform
 from pulser.register import RectangularLatticeLayout
 from pulser.waveforms import CustomWaveform
 import multiprocessing as mp
+from qadence import DiffMode
+from qadence.backends.pyqtorch.config import Configuration as PyQConfig
+from qadence import QuantumModel, Z, kron
 
 from app.core.models.nets.layers.chebyshev_transformator import ChebyshevTransformator
-from app.core.utils.backend import get_optimal_device
+from app.core.utils.backend import TrainConfig, get_optimal_device
 from app.core.utils.parallel_utils import CPUProcessPoolSingleton, GPUProcessPoolSingleton
 
 logger = logging.getLogger("PulserFunction")
@@ -281,6 +284,50 @@ class PulserFunction(torch.autograd.Function):
                 )
         else:
             raise NotImplementedError("Real QPU training not implemented")
+
+    @staticmethod
+    def build_qadence_pyqtorch_config(
+        backend_name: str,
+        infrastructure_params: dict,
+        *,
+        with_noise: bool = False,
+    ) -> TrainConfig:
+        if backend_name != "neutral_atom_sim":
+            raise NotImplementedError("Differentiable QPU training is not supported")
+
+        use_gpu = bool(infrastructure_params.get("pulser_sv_gpu", False))
+        pyq_cfg = PyQConfig(
+            loop_expectation=True,
+            use_gradient_checkpointing=False,
+            use_single_qubit_composition=True,
+        )
+        # Nota: con rumore/sistemi aperti o vincoli d'impulso stretti,
+        # verifica sempre il comportamento del backend installato nella tua venv.
+        _ = with_noise
+        logging.getLogger(__name__).warning(
+            "PyQTorch config does not enforce Pulser dt/channel constraints; re-target to Pulser for QPU."
+        )
+        return TrainConfig(
+            backend="pyqtorch",
+            diff_mode=DiffMode.AD,
+            pyq_config=pyq_cfg,
+            use_gpu=use_gpu,
+        )
+
+    @classmethod
+    def run_step(cls, seq, params, backend_name, noise_model, infrastructure_params, *, training: bool):
+        if training:
+            train_cfg = cls.build_qadence_pyqtorch_config(backend_name, infrastructure_params)
+            # Qui NON passi `seq`: passi `params` al tuo blocco/modello Qadence (costruito a mano,
+            # non derivato in automatico da `seq`), fai backward() e aggiorni `params`.
+            # Poi ricostruisci `seq = build_sequence_from_params(params)` per il passo sotto.
+            _ = train_cfg
+            raise NotImplementedError("Collega qui il tuo qadence_block(params) -> loss.backward()")
+
+        # Inferenza / verifica fisica su `seq` (il tuo codice di prima)
+        sv_cfg = cls.build_sv_config(backend_name, noise_model, infrastructure_params)
+        backend = SVBackend(sequence=seq, config=sv_cfg, mimic_qpu=True)
+        return backend.run()
 
     @staticmethod
     def map_to_layout(
@@ -568,6 +615,25 @@ class PulserFunction(torch.autograd.Function):
             waves_size, 
             phase_param_size
         )
+       
+        train_cfg = PulserFunction.build_qadence_pyqtorch_config(
+                backend_name, infrastructure_params
+            )
+        model = QuantumModel(
+                circuit=circuit,
+                observable=observable,
+                backend=train_cfg.backend,
+                diff_mode=train_cfg.diff_mode,
+                configuration=train_cfg.pyq_config,
+            )
+        if train_cfg.use_gpu and torch.cuda.is_available():
+            model = model.to("cuda")
+
+        # Obbligatorio dentro autograd.Function.forward per avere un grafo in backward
+        p_req = params.detach().requires_grad_(True)
+        with torch.enable_grad():
+            param_map = {"theta": p_req}  # mappa ai nomi dei parametri del circuit
+            out = model.expectation(values=param_map)
 
         config = PulserFunction.build_sv_config(backend_name, noise_model, infrastructure_params)
         backend = SVBackend(sequence=seq, config=config, mimic_qpu=True)

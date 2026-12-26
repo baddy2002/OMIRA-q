@@ -16,4 +16,15 @@ def get_optimal_device():
 
 #Pulser 
 
+from dataclasses import dataclass
+from qadence import DiffMode
+from qadence.backends.pyqtorch.config import Configuration as PyQConfig
+
+@dataclass
+class TrainConfig:
+    backend: str
+    diff_mode: DiffMode
+    pyq_config: PyQConfig
+    use_gpu: bool
+
 #Bloqade

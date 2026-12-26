@@ -96,3 +96,4 @@ class GPUProcessPoolSingleton:
     @classmethod
     def get_executor(cls, max_workers=4):
         return cls(max_workers=max_workers).executor
+
