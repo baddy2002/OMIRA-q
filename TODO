@@ -53,6 +53,11 @@ estrai pesi di fusion_head per vedere il contributo
 del layer quantistico e di quello classico insieme
 
 POST CHIAMATA: 
-0. esecuzione cluster 112 core Leonardo               v
-1. metti a posto featurizer come concordato con anita con le ultime features della rete allenata
-2. fubini study
+0. esecuzione cluster 112 core Leonardo               [DONE]
+1. metti a posto featurizer come concordato con anita con le ultime features della rete allenata   [TO BE TESTED]
+2. fubini study                        
+3. Cambiare il primo param di AMP e DET si potrebbe pensare di "congelare" il primo parametro  con un valore fisso, 
+   usare solo 2 parametri e risparmiarsi quelle 4 esecuzioni per campione tagliando un po' i tempi
+4. aumentare spostamento qubit in x e y [DONE]
+
+

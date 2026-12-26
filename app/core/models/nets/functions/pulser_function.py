@@ -23,12 +23,18 @@ logger = logging.getLogger("PulserFunction")
 class PulserFunction(torch.autograd.Function):
     log_printed = False
     #TODO: rendere apprendibili? 
-    _EPS_POS: float =1e-2
+    _EPS_POS: float =1e-1
     _EPS_POS_MIN: float =1e-3
-    _EPS_POS_MAX: float =5e-2
+    _EPS_POS_MAX: float = 1
+    _pos_eps_state: dict[int, list[float]] = {}
+
     _EPS_WAVE: float =1e-3
     _EPS_WAVE_MIN: float =1e-4
     _EPS_WAVE_MAX: float =5e-1
+
+    @classmethod
+    def reset_pos_eps_state(cls) -> None:
+        cls._pos_eps_state.clear()
 
     @staticmethod
     def _build_register(num_qubits, qubit_max_origin_distance, qubit_min_distance, max_layout_fill_factor, qubit_positions_coords):
@@ -1135,7 +1141,10 @@ class PulserFunction(torch.autograd.Function):
         batch_size = orig_shape[0]
         flat_base = base_tensor.reshape(batch_size, -1)  # [B, M]
         num_params = flat_base.shape[1]
-
+        #setdefault non sovrascrive una chiave già presente, se num_params esiste già in _pos_eps_state, restituisce la lista esistente
+        eps_state = PulserFunction._pos_eps_state.setdefault(
+            num_params, [float(eps)] * num_params
+        )
         if mask is not None:
             if mask.shape != orig_shape:
                 raise ValueError(
@@ -1156,8 +1165,11 @@ class PulserFunction(torch.autograd.Function):
                 continue
 
 
-            # scala globale del registro (o per asse) per non far variare eps_p tra atomi
-            eps_p = max(PulserFunction._EPS_POS_MIN, min(PulserFunction._EPS_POS_MAX, eps * max(global_scale, 1e-1)))
+            eps_p = max(
+                PulserFunction._EPS_POS_MIN,
+                min(PulserFunction._EPS_POS_MAX, float(eps_state[p])),
+            )
+
             two_eps = 2.0 * eps_p
             
             # Costruisci batch +eps e -eps solo dove active_p è True
@@ -1170,7 +1182,13 @@ class PulserFunction(torch.autograd.Function):
             y_plus = eval_fn(pert_plus_flat.reshape(orig_shape))    # [B, 21]
             y_minus = eval_fn(pert_minus_flat.reshape(orig_shape))  # [B, 21]
             diff = (y_plus - y_minus).abs()
-            logger.info(f"differenza tra theta + eps_p e theta - eps_p: max={diff.max().item():.6e}, mean={diff.mean().item():.6e}")
+
+            
+            if (diff == 0.0).all():
+                eps_state[p] = min(PulserFunction._EPS_POS_MAX, eps_p * 1.5)
+            elif diff.max().item() > 0.15:
+                eps_state[p] = max(PulserFunction._EPS_POS_MIN, eps_p * 0.7)
+
             # d(y) / d(theta_p) -> [B, 21]
             dy_dp = (y_plus - y_minus) / two_eps
 
